@@ -21,6 +21,7 @@ RESULTS_DIR="./results"
 # ── Defaults ────────────────────────────────────────────────────────────────
 MODEL_URL="http://192.168.2.170:8001"
 MODEL_NAME=""
+API_MODEL=""        # model id sent to the endpoint; defaults to --model-name (llama-server ignores it, a hosted API does not)
 API_KEY="${LLAMA_API_KEY:-}"
 SCENARIO=""          # If set, run only this scenario (e.g., LD3)
 JUDGE_URL=""         # If set, send each response to judge for rubric scoring
@@ -30,12 +31,17 @@ TEMPERATURE=0.1
 REASONING_BUDGET=""   # llama-server: thinking tokens before the server closes the block; must leave room under MAX_TOKENS for the answer
 PARALLEL=0           # Run all scenarios in parallel (default: sequential)
 DELAY_BETWEEN=0      # Seconds to sleep between scenarios (courtesy gap for shared server)
+MAX_TIME=600         # curl --max-time per request; raise it for a slow reasoning model
+HTTP_RETRIES=5       # 429/500/502/503/504 are retried with backoff (Retry-After wins); anything else is not
+STREAM=0             # --stream: request SSE and assemble it; for endpoints that cut a non-streamed request (Hetzner: at 300 s)
 
 # ── Argument parsing ────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --model-url)    MODEL_URL="$2";    shift 2 ;;
     --model-name)   MODEL_NAME="$2";   shift 2 ;;
+    --api-model)    API_MODEL="$2";    shift 2 ;;
+    --max-time)     MAX_TIME="$2";     shift 2 ;;
     --api-key)      API_KEY="$2";      shift 2 ;;
     --scenario)     SCENARIO="$2";     shift 2 ;;
     --judge-url)    JUDGE_URL="$2";    shift 2 ;;
@@ -44,10 +50,12 @@ while [[ $# -gt 0 ]]; do
     --reasoning-budget) REASONING_BUDGET="$2"; shift 2 ;;
     --parallel)     PARALLEL=1;        shift ;;
     --delay-between) DELAY_BETWEEN="$2"; shift 2 ;;
+    --stream)       STREAM=1;          shift ;;
     --verbose|-v)   VERBOSE=1;         shift ;;
     *) echo "Unknown arg: $1"; exit 1 ;;
   esac
 done
+: "${API_MODEL:=$MODEL_NAME}"
 
 if [[ -z "$MODEL_NAME" ]]; then
   echo "ERROR: --model-name is required"
@@ -67,7 +75,7 @@ call_model() {
 import json, sys
 prompt = sys.stdin.read()
 payload = {
-    'model': '$MODEL_NAME',
+    'model': '$API_MODEL',
     'messages': [
         {
             'role': 'system',
@@ -89,21 +97,80 @@ payload = {
 if '$REASONING_BUDGET':
     payload['reasoning_budget_tokens'] = int('$REASONING_BUDGET')
     payload['reasoning_budget_message'] = '\\n\\nI have used my thinking budget. I must stop here and give my final answer now.'
+if '$STREAM' == '1':
+    payload['stream'] = True
+    payload['stream_options'] = {'include_usage': True}
 print(json.dumps(payload))
 " <<< "$prompt")
 
-  local auth_header=""
-  if [[ -n "$API_KEY" ]]; then
-    auth_header="-H \"Authorization: Bearer ${API_KEY}\""
+  # A hosted endpoint answers overload with a status, not a dropped connection.
+  # Retry those; the body of a final failure still reaches the parser below and
+  # is recorded as an error, never as an answer.
+  local response code attempt=0 pause after hdr
+  hdr=$(mktemp)
+  while :; do
+    response=$(curl -s -D "$hdr" -w '\n%{http_code}' \
+      -X POST "${MODEL_URL}/v1/chat/completions" \
+      -H "Content-Type: application/json" \
+      ${API_KEY:+-H "Authorization: Bearer ${API_KEY}"} \
+      -d "$payload" \
+      --max-time "$MAX_TIME")
+    code=${response##*$'\n'}
+    response=${response%$'\n'*}
+    case "$code" in 429|500|502|503|504) ;; *) break ;; esac
+    (( attempt >= HTTP_RETRIES )) && break
+    attempt=$((attempt + 1))
+    after=$(grep -i '^retry-after:' "$hdr" | tr -dc '0-9' || true)
+    pause=${after:-$(( 30 * 2 ** (attempt - 1) ))}
+    (( pause > 600 )) && pause=600
+    echo "  HTTP $code; retry $attempt/$HTTP_RETRIES in ${pause}s" >&2
+    sleep "$pause"
+  done
+  rm -f "$hdr"
+
+  # A streamed reply is reassembled into the non-streamed shape the parsers
+  # below read. An error body is plain JSON and passes through unchanged.
+  if [[ "$STREAM" == 1 && "$response" == data:* ]]; then
+    response=$(python3 -c "
+import json, sys
+content, reasoning, finish, usage = [], [], None, None
+for line in sys.stdin:
+    if not line.startswith('data: '):
+        continue
+    data = line[6:].strip()
+    if data == '[DONE]':
+        break
+    try:
+        d = json.loads(data)
+    except ValueError:
+        continue
+    usage = d.get('usage') or usage
+    for ch in d.get('choices') or []:
+        delta = ch.get('delta') or {}
+        content.append(delta.get('content') or '')
+        reasoning.append(delta.get('reasoning_content') or delta.get('reasoning') or '')
+        finish = ch.get('finish_reason') or finish
+print(json.dumps({'choices': [{'message': {'content': ''.join(content),
+                                           'reasoning_content': ''.join(reasoning)},
+                               'finish_reason': finish}], 'usage': usage}))
+" <<< "$response")
   fi
 
-  local response
-  response=$(curl -s \
-    -X POST "${MODEL_URL}/v1/chat/completions" \
-    -H "Content-Type: application/json" \
-    ${API_KEY:+-H "Authorization: Bearer ${API_KEY}"} \
-    -d "$payload" \
-    --max-time 600)
+  # One line per request: status, retries, finish_reason and token usage.
+  python3 -c "
+import json, sys
+raw = sys.stdin.read()
+usage_log, retries, code, name = sys.argv[1:5]
+try:
+    d = json.loads(raw)
+    ch0 = (d.get('choices') or [{}])[0]
+    rec = {'file': name, 'http_code': code, 'http_retries': int(retries),
+           'finish_reason': ch0.get('finish_reason'), 'usage': d.get('usage')}
+except ValueError:
+    rec = {'file': name, 'http_code': code, 'http_retries': int(retries), 'error': 'unparsable body'}
+with open(usage_log, 'a') as f:
+    f.write(json.dumps(rec) + '\n')
+" "${output_dir}/${timestamp}-requests.jsonl" "$attempt" "$code" "$(basename "$output_file")" <<< "$response" || true
 
   # Extract content from response
   python3 -c "
@@ -121,7 +188,7 @@ try:
         print('ERROR: truncated (finish_reason=length, empty content — raise --max-tokens)', file=sys.stderr)
         sys.exit(1)
     if not content.strip():
-        content = msg.get('reasoning_content', '')
+        content = msg.get('reasoning_content') or msg.get('reasoning') or ''
     print(content)
 except Exception as e:
     print(f'ERROR parsing response: {e}', file=sys.stderr)

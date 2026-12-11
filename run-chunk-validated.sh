@@ -35,6 +35,14 @@ MAX_TIME="${EVAL_MAX_TIME:-3600}"
 # Keep EVAL_MAX_TIME consistent: budget/gen-speed + prefill must fit inside it.
 MAX_TOKENS="${EVAL_MAX_TOKENS:-49152}"
 
+# Stream the response (EVAL_STREAM=1). Hosted gateways can cut a non-streamed
+# request at a fixed wall time no matter how long the model needs: Hetzner's
+# inference API returns nothing after exactly 300 s, which lost every attempt at
+# chunk 9 (the longest answer). A streamed response keeps the connection busy.
+# The content is assembled from the deltas, so the saved answer is the same;
+# finish_reason and usage go to stderr, since a truncated answer must be visible.
+STREAM="${EVAL_STREAM:-0}"
+
 # Extract ALL section headers (not just the first), all question ID prefixes,
 # and the total question count. The old version only grabbed the first `## `
 # header which caused a real bug: on chunks like chunk1 (Networking+Linux) or
@@ -87,6 +95,7 @@ for attempt in $(seq 0 "$MAX_RETRIES"); do
     --arg sections "$ALL_SECTIONS" \
     --arg total "$TOTAL_Q" \
     --argjson max_tokens "$MAX_TOKENS" \
+    --argjson stream "$([[ $STREAM == 1 ]] && echo true || echo false)" \
     '{
       "model": $model,
       "messages": [
@@ -96,7 +105,7 @@ for attempt in $(seq 0 "$MAX_RETRIES"); do
       "temperature": 0.1,
       "top_p": 0.95,
       "max_tokens": $max_tokens
-    }')
+    } + (if $stream then {"stream": true, "stream_options": {"include_usage": true}} else {} end)')
 
   echo "Sending to $MODEL_NAME [nonce=$NONCE] (attempt $((attempt+1)))..." >&2
   START=$(date +%s)
@@ -107,6 +116,37 @@ for attempt in $(seq 0 "$MAX_RETRIES"); do
   END=$(date +%s)
   echo "Completed in $((END - START))s" >&2
 
+  if [[ $STREAM == 1 ]]; then
+    CONTENT=$(echo "$RESPONSE" | python3 -c "
+import json, sys
+parts, finish, usage, other = [], None, None, []
+for line in sys.stdin:
+    line = line.strip()
+    if not line.startswith('data: '):
+        if line:
+            other.append(line)
+        continue
+    payload = line[6:]
+    if payload == '[DONE]':
+        break
+    try:
+        d = json.loads(payload)
+    except ValueError:
+        continue
+    usage = d.get('usage') or usage
+    for ch in d.get('choices') or []:
+        parts.append((ch.get('delta') or {}).get('content') or '')
+        finish = ch.get('finish_reason') or finish
+content = ''.join(parts)
+print(f'stream: finish_reason={finish} usage={json.dumps(usage)}', file=sys.stderr)
+if other:
+    print('stream: non-SSE body: ' + ' '.join(other)[:300], file=sys.stderr)
+if len(content) < 100:
+    print('ERROR: Content too short (' + str(len(content)) + ' chars)', file=sys.stderr)
+    sys.exit(1)
+print(content)
+") || { echo "ERROR: Parse failed or content too short" >&2; continue; }
+  else
   CONTENT=$(echo "$RESPONSE" | python3 -c "
 import json, sys, re
 raw = sys.stdin.read()
@@ -123,6 +163,7 @@ except Exception as e:
     print(f'ERROR: {e}', file=sys.stderr)
     sys.exit(1)
 " 2>/dev/null) || { echo "ERROR: Parse failed or content too short" >&2; continue; }
+  fi
 
   # Validate: every expected ID prefix must appear at least 3 times. This
   # catches silent section-truncation where the model only answers the first

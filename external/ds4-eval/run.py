@@ -55,6 +55,24 @@ BUDGET_PROBE_QUESTION = ("How many ordered triples (a,b,c) of positive integers 
 RETRIES = 2
 RETRY_PAUSE = 60
 
+# A hosted endpoint answers overload with a status instead of a dropped
+# connection: 429 for a rate limit, a 5xx from its gateway. Those are retried
+# on their own counter with exponential backoff, Retry-After winning when the
+# server sends one; any other status is not retried. A case still failing after
+# HTTP_RETRIES is scored as an error, never as a wrong answer.
+HTTP_RETRY_CODES = {429, 500, 502, 503, 504}
+HTTP_RETRIES = 5
+HTTP_BACKOFF = 30
+HTTP_BACKOFF_MAX = 600
+
+
+def http_retry_pause(e: urllib.error.HTTPError, attempt: int) -> int:
+    """Seconds before HTTP retry number `attempt` (1-based)."""
+    after = (e.headers.get("Retry-After") or "").strip() if e.headers else ""
+    if after.isdigit():
+        return min(HTTP_BACKOFF_MAX, max(1, int(after)))
+    return min(HTTP_BACKOFF_MAX, HTTP_BACKOFF * 2 ** (attempt - 1))
+
 # Silence this long on an open stream is a stall, not thinking: seen twice on
 # GLM-5.3-Flash, the server kept generating (n_decoded climbing past the
 # reasoning budget) while the stream carried nothing, and the case ended with
@@ -306,7 +324,10 @@ def post_stream(url: str, key: str, body: dict, timeout: int) -> dict:
                 if choices:
                     delta = choices[0].get("delta") or {}
                     content_piece = delta.get("content")
-                    reasoning_piece = delta.get("reasoning_content")
+                    # llama-server names the field reasoning_content; vLLM and
+                    # hosted OpenAI-compatible APIs name it reasoning.
+                    reasoning_piece = (delta.get("reasoning_content")
+                                       or delta.get("reasoning"))
                     if content_piece:
                         content_parts.append(content_piece)
                         n_pieces += 1
@@ -394,6 +415,7 @@ def summarise(records, args, sampling, blob, started, t0, snapshot) -> dict:
         "reasoning_budget": args.reasoning_budget,
         "budget_hits": sum(1 for r in records if r.get("budget_hit")),
         "retried": sum(1 for r in records if r.get("retries")),
+        "http_retries": sum(r.get("http_retries", 0) for r in records),
         "stalled": sum(1 for r in records if r.get("stalled")),
         "force": not args.no_force, "server": snapshot,
         "started": started.isoformat(),
@@ -436,6 +458,7 @@ def execute(cases, args, sampling, blob, snapshot, outdir) -> tuple:
         prompt_tokens = completion_tokens = None
         estimated = False
         retries = 0
+        http_retries = 0
         stalled = False
         while True:
             forced = False
@@ -464,6 +487,13 @@ def execute(cases, args, sampling, blob, snapshot, outdir) -> tuple:
                     estimated = estimated or est2
             except urllib.error.HTTPError as e:
                 err = f"{type(e).__name__}: {e}"
+                if e.code in HTTP_RETRY_CODES and http_retries < HTTP_RETRIES:
+                    http_retries += 1
+                    pause = http_retry_pause(e, http_retries)
+                    print(f"    HTTP {e.code}; retry {http_retries}/{HTTP_RETRIES} "
+                          f"in {pause}s", flush=True)
+                    time.sleep(pause)
+                    continue
             except (urllib.error.URLError, OSError, KeyError, ValueError) as e:
                 err = f"{type(e).__name__}: {e}"
                 if retries < RETRIES:
@@ -488,6 +518,7 @@ def execute(cases, args, sampling, blob, snapshot, outdir) -> tuple:
             "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
             "estimated": estimated, "forced": forced,
             "budget_hit": BUDGET_MESSAGE.strip() in reasoning, "retries": retries,
+            "http_retries": http_retries,
             "stalled": stalled,
             "repeated_lines": repeated_lines, "repeated_sentences": repeated_sentences,
             "error": err, "response": content,

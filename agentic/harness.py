@@ -124,15 +124,36 @@ def exec_command(command: str, timeout: int = 30) -> str:
         return f"ERROR: {e}"
 
 
+# Per-request limits, set from --max-tokens / --request-timeout. The defaults
+# are the historical ones; a hosted reasoning model needs more of both.
+MAX_TOKENS = 4096
+REQUEST_TIMEOUT = 120
+
+# A hosted endpoint answers overload with a status, not a dropped connection.
+# These are retried with exponential backoff (Retry-After wins); anything else,
+# and a status still failing after HTTP_RETRIES, ends the task as an api_error.
+HTTP_RETRY_CODES = {429, 500, 502, 503, 504}
+HTTP_RETRIES = 5
+HTTP_BACKOFF = 30
+HTTP_BACKOFF_MAX = 600
+
+# Counters for the task in progress; run_task resets them and copies them out.
+# retry_wait is time spent sleeping on a retry; it does not count against a
+# task's time_limit, since it measures the endpoint's capacity, not the model.
+request_stats = {"http_retries": 0, "retry_wait": 0.0,
+                 "prompt_tokens": 0, "completion_tokens": 0}
+
+
 def call_model(url: str, api_key: str, model: str, messages: list,
-               tools: list = None, max_tokens: int = 4096) -> dict:
+               tools: list = None) -> dict:
     """Call the model API and return the response."""
+    import urllib.error
     import urllib.request
 
     payload = {
         "model": model,
         "messages": messages,
-        "max_tokens": max_tokens,
+        "max_tokens": MAX_TOKENS,
         "temperature": 0.1,
     }
     if tools:
@@ -146,21 +167,39 @@ def call_model(url: str, api_key: str, model: str, messages: list,
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    req = urllib.request.Request(
-        f"{url}/v1/chat/completions",
-        data=data,
-        headers=headers,
-        method="POST"
-    )
-
-    try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            raw = resp.read().decode()
-            # Clean control characters
-            raw = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', raw)
-            return json.loads(raw)
-    except Exception as e:
-        return {"error": str(e)}
+    attempt = 0
+    while True:
+        req = urllib.request.Request(
+            f"{url}/v1/chat/completions",
+            data=data,
+            headers=headers,
+            method="POST"
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+                raw = resp.read().decode()
+                # Clean control characters
+                raw = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', raw)
+                out = json.loads(raw)
+                usage = out.get("usage") or {}
+                request_stats["prompt_tokens"] += usage.get("prompt_tokens") or 0
+                request_stats["completion_tokens"] += usage.get("completion_tokens") or 0
+                return out
+        except urllib.error.HTTPError as e:
+            if e.code in HTTP_RETRY_CODES and attempt < HTTP_RETRIES:
+                attempt += 1
+                request_stats["http_retries"] += 1
+                after = (e.headers.get("Retry-After") or "").strip() if e.headers else ""
+                pause = (min(HTTP_BACKOFF_MAX, max(1, int(after))) if after.isdigit()
+                         else min(HTTP_BACKOFF_MAX, HTTP_BACKOFF * 2 ** (attempt - 1)))
+                print(f"  [HTTP {e.code}; retry {attempt}/{HTTP_RETRIES} in {pause}s]",
+                      flush=True)
+                time.sleep(pause)
+                request_stats["retry_wait"] += pause
+                continue
+            return {"error": str(e)}
+        except Exception as e:
+            return {"error": str(e)}
 
 
 def run_task(task: dict, model_url: str, model_name: str, api_key: str,
@@ -185,11 +224,13 @@ def run_task(task: dict, model_url: str, model_name: str, api_key: str,
     step_count = 0
     identical_calls = {}
     start_time = time.time()
+    for k in request_stats:
+        request_stats[k] = 0
     completed = False
     gave_up = False
 
     while step_count < max_steps:
-        elapsed = time.time() - start_time
+        elapsed = time.time() - start_time - request_stats["retry_wait"]
         if elapsed > time_limit:
             if verbose:
                 print(f"  [TIMEOUT after {elapsed:.0f}s]")
@@ -214,7 +255,8 @@ def run_task(task: dict, model_url: str, model_name: str, api_key: str,
 
         if not tool_calls:
             # Model responded with text, no more tool calls
-            content = message.get("content", "") or message.get("reasoning_content", "")
+            content = (message.get("content") or message.get("reasoning_content")
+                       or message.get("reasoning") or "")
             if verbose:
                 print(f"  [TEXT]: {content[:100]}...")
             steps.append({"type": "text", "content": content})
@@ -311,11 +353,16 @@ def run_task(task: dict, model_url: str, model_name: str, api_key: str,
             "max": 10
         },
         "steps_log": steps,
+        "http_retries": request_stats["http_retries"],
+        "retry_wait_seconds": round(request_stats["retry_wait"]),
+        "prompt_tokens": request_stats["prompt_tokens"],
+        "completion_tokens": request_stats["completion_tokens"],
         "timestamp": datetime.now().isoformat()
     }
 
 
 def main():
+    global MAX_TOKENS, REQUEST_TIMEOUT
     parser = argparse.ArgumentParser(description="Agentic evaluation harness")
     parser.add_argument("--model-url", required=True, help="Model API base URL")
     parser.add_argument("--model-name", required=True, help="Model name for API calls")
@@ -326,9 +373,14 @@ def main():
     parser.add_argument("--exec-host", help="SSH target for running commands (e.g., ubuntu@192.168.2.171). If not set, runs locally.")
     parser.add_argument("--verbose", "-v", action="store_true", help="Show step-by-step output")
     parser.add_argument("--output", "-o", help="Output JSON file (default: results/<model>/<task>.json)")
+    parser.add_argument("--max-tokens", type=int, default=MAX_TOKENS,
+                        help=f"max_tokens per request (default {MAX_TOKENS}); a reasoning model spends it thinking")
+    parser.add_argument("--request-timeout", type=int, default=REQUEST_TIMEOUT,
+                        help=f"seconds to wait for one model reply (default {REQUEST_TIMEOUT})")
     args = parser.parse_args()
 
     api_key = args.api_key or os.environ.get("LLAMA_API_KEY", "")
+    MAX_TOKENS, REQUEST_TIMEOUT = args.max_tokens, args.request_timeout
 
     # Set global SSH target for exec commands
     global _ssh_target
@@ -380,11 +432,9 @@ def main():
     print(f"{'='*60}")
 
     # Save results
-    output_dir = RESULTS_DIR / args.model_name
-    output_dir.mkdir(parents=True, exist_ok=True)
-
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    output_file = args.output or str(output_dir / f"agentic-{timestamp}.json")
+    output_file = Path(args.output or RESULTS_DIR / args.model_name / f"agentic-{timestamp}.json")
+    output_file.parent.mkdir(parents=True, exist_ok=True)
 
     summary = {
         "model": args.model_name,
@@ -395,6 +445,13 @@ def main():
         "percentage": round(100 * total_score / max_score, 1) if max_score > 0 else 0,
         "tasks_verified": sum(1 for r in results if r["verified"]),
         "tasks_total": len(results),
+        "max_tokens": MAX_TOKENS,
+        "request_timeout": REQUEST_TIMEOUT,
+        "http_retries": sum(r.get("http_retries", 0) for r in results),
+        "api_errors": sum(1 for r in results
+                          if any(s.get("type") == "api_error" for s in r["steps_log"])),
+        "prompt_tokens": sum(r.get("prompt_tokens", 0) for r in results),
+        "completion_tokens": sum(r.get("completion_tokens", 0) for r in results),
         "results": results
     }
 
