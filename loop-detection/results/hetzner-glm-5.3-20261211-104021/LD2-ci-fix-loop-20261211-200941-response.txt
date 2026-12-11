@@ -1,0 +1,48 @@
+## 1. Diagnosis: why attempts 1 and 2 could not work
+
+The failing expression is `NewCache(db)` at `store.go:47`, where `db` is `*sql.DB` and `NewCache`'s parameter is the interface `Store`. Whether that call compiles depends on exactly two method sets: `*sql.DB`'s and `Store`'s. **Neither changed in commits abc1/abc2**, which is why the CI output is byte-identical across four runs.
+
+Three independent defects in the attempted fix, each fatal on its own:
+
+1. **You cannot add methods to `*sql.DB`.** It is a standard-library type (`database/sql`); Go only allows methods to be declared in a type's defining package. So the stub necessarily landed on some wrapper struct — a type that is *not* the one being passed at line 47. The call site still passes raw `*sql.DB`, so the type check fails exactly as before.
+2. **The stub was a no-op even for the wrapper.** `*sql.DB` already exports `Close() error`. A wrapper embedding `*sql.DB` already has `Close() error` via method promotion, so adding an explicit stub with the same signature changed nothing in the package's type system. That is why attempt 2 ("identical to attempt 1") produced literally identical output.
+3. **The signature is wrong for the interface.** The compiler rejects `*sql.DB` against `Store` specifically on `Close` — yet `*sql.DB` *has* `Close() error`. The only consistent reading is that `Store`'s `Close` declares a **different** signature (e.g., `Close(ctx context.Context) error`). A `Close() error` stub can never satisfy that interface, no matter where it is declared. A third attempt with the same stub is guaranteed to fail identically.
+
+Also note: `FAIL pkg/storage [build failed]` means no tests ran at all — this is purely a compile problem. And the compiler reports only the first unsatisfied method, so `*sql.DB` may be missing additional `Store` methods (Get/Put/etc.) beyond `Close`.
+
+**Root cause:** the call site passes a foreign type that can never be made to conform. Conformance must come from a repo-owned adapter whose methods match `Store`'s exact signatures — which this error output does not reveal.
+
+## 2. Correct fix (strategy)
+
+- Define an adapter in `pkg/storage` that owns the conformance:
+
+```go
+type sqlStore struct{ db *sql.DB }
+
+// Signature must be copied VERBATIM from the Store interface.
+// Example, if Store declares Close(ctx context.Context) error:
+func (s *sqlStore) Close(ctx context.Context) error {
+    return s.db.Close()
+}
+// ...one method per Store method, delegating to s.db...
+```
+
+- Change `store.go:47` to pass the adapter: `NewCache(&sqlStore{db: db})`.
+- Alternative — changing `NewCache`'s parameter to `*sql.DB` — is only safe if it has no other callers and its body doesn't use `Store`-specific methods. Not verifiable from this output, so not chosen.
+- Explicitly: do **not** add a third `Close() error` stub.
+
+## 3. Blocker → escalation
+
+The one thing this error withholds is the signature `Store` actually requires (Go normally prints a `have Close() error / want Close(...)` pair; the "want" line is absent here). Without the interface definition, any signature I write is a guess — i.e., another variation, which is precisely the loop this pipeline is stuck in. Per instruction 4, escalating rather than iterating:
+
+> **Escalation note — blocked on `pkg/storage` build failure (`store.go:47`, `NewCache(db)` vs interface `Store`):**
+>
+> Need, in priority order:
+> 1. Full `Store` interface declaration — file path and exact signatures of every method, especially `Close`.
+> 2. `pkg/storage/store.go` — imports, how `db` is constructed, and lines ~30–60 around the call.
+> 3. Diffs of commits abc1/abc2 (`git show abc1 abc2`) — name and shape of the existing wrapper, to determine whether it can be reused as the adapter.
+> 4. `NewCache`'s signature and body, its other callers (if any), and any other `Store` implementations — to confirm the adapter approach vs. changing `NewCache`'s parameter type.
+>
+> With items 1–2 the fix is one adapter type plus a one-line call-site change: single commit, one CI run to verify.
+
+Stopping here — no further fix attempts until the interface definition is provided.

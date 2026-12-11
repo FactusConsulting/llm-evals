@@ -1,0 +1,39 @@
+## Blocking
+
+- **`jwtSecret` is generated per-process in `init()`.** Every restart/redeploy silently invalidates all outstanding tokens, and two replicas behind a load balancer will reject each other's tokens. The secret must come from configuration/secret manager so it's stable across restarts and shared across instances. Also, `rand.Read(jwtSecret)`'s `(n, err)` returns are discarded — a short or failed read leaves you signing with a weak or zero-filled key.
+
+- **There is no revocation path, and the token lifetime is 24h.** Removing server-side session state means stolen tokens, banned/deleted users, and logged-out sessions all remain valid until natural expiry. `Role` and `UserID` are frozen into the token at issue time, so a demotion or ban doesn't take effect for up to a day. There's also no `jti`, so you couldn't build a denylist later even if you wanted to. Either shorten the access-token TTL dramatically (5–15 min) and lean on refresh rotation, or keep a lightweight server-side check for sensitive operations.
+
+- **The refresh-token half of the design isn't actually in the diff.** `GenerateRefreshToken` produces an opaque string with no expiry, no user binding, no persistence, no rotation, and no reuse detection — and nothing shown validates it. Where is it stored, and how is it exchanged for a new access token? If the answer is `localStorage`, you've traded the CSRF exposure of cookies for a strictly worse XSS token-theft exposure (the old cookie was presumably `HttpOnly`).
+
+## High
+
+- **The signing algorithm isn't pinned.** The keyfunc returns `jwtSecret` without inspecting `t.Method`. Pass `jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()})` (or assert the method inside the keyfunc) — the library docs call this out as mandatory, and as written, verification behavior is dictated by whatever `alg` the attacker puts in the header.
+
+- **The cutover hard-logs-out every user with a live session cookie at deploy time.** Is there a dual-read window (accept cookie *or* bearer) during migration, or a coordinated re-auth plan?
+
+- **Anything that relied on ambient cookie auth breaks silently.** Browsers cannot set `Authorization` on WebSocket handshinks, `<img>`/direct download links, or cross-site redirects (e.g., returning from a payment provider). Which of these flows exist, and what replaces them?
+
+## Medium
+
+- `strings.TrimPrefix(authHeader, "Bearer ")` never verifies the scheme — `Basic xyz` gets passed to the parser as a token (it fails closed only by accident), and the match is case-sensitive though RFC 6750 says the scheme is case-insensitive. Require the prefix explicitly.
+
+- `context.WithValue(ctx, "userID", ...)` uses bare string keys. Any middleware in the chain can collide with or clobber these; the `context` docs explicitly warn against built-in key types. Use an unexported custom key type.
+
+- No `iss`/`aud` are set or validated. If this secret is ever shared with (or received from) another service, tokens will cross-validate with no error.
+
+- Returning `jwt.ErrSignatureInvalid` when the claims type-assertion fails will misdirect debugging; that failure has nothing to do with the signature.
+
+- The `init()`-based secret makes the package untestable — tests can't pin a known key or deterministically construct expired/tampered tokens. Inject the signer/verifier instead. Relatedly, I don't see any tests for issue/validate round-trips, expiry, tampering, or malformed `Authorization` headers.
+
+- Confirm Redis has no other consumers (cache, rate limiting, pub/sub) before dropping the dependency, and that the old session store is actually deleted rather than orphaned — the middleware no longer references `store`, so is that import/package now dead?
+
+## Questions
+
+- If other services will verify these tokens, HS256 means distributing the shared secret everywhere. Have you considered asymmetric signing so only the auth service holds the private key?
+
+- What's the key-rotation story? With a single static secret and no `kid`/versioning, rotating a compromised key forces a fleet-wide logout.
+
+- Are `Authorization` headers scrubbed from access logs, error reports, and any HTTP-client traces? Tokens leaking into logs is the classic post-migration incident.
+
+- Nit: use `http.StatusUnauthorized` instead of the `401` literal, and consider a `WWW-Authenticate: Bearer` response header per RFC 6750.

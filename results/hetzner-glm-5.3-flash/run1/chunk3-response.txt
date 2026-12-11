@@ -1,0 +1,430 @@
+# OpenTofu / Terraform
+
+**T1 — `tofu plan` vs `tofu apply`**
+`plan` performs a refresh of state and computes a dry-run diff: what will be created, changed, or destroyed — without touching infrastructure. `apply` executes those changes against the real infrastructure (it runs an implicit plan first, then asks for approval unless `-auto-approve` is set). A plan can be saved with `-out=` and later applied verbatim, guaranteeing what you reviewed is what runs.
+
+**T2 — State and remote state**
+State (`terraform.tfstate`) is OpenTofu's mapping between configuration addresses and real resource IDs, plus cached resource attributes and metadata. It's how OpenTofu knows what it manages and detects drift. Remote state (S3, GCS, Azure Blob, etc.) matters because it: enables team collaboration, provides locking to prevent concurrent corrupting writes, is versioned/encrypted/backed up, and can be read by other configurations via `terraform_remote_state`. Local state on a laptop is easily lost and unshareable.
+
+**T3 — `count` vs `for_each`**
+`count` creates N identical instances addressed by index (`resource[0]`, `[1]`…). `for_each` creates one instance per key in a map or set of strings, addressed by key (`resource["web1"]`). `for_each` is preferred when instances are distinct or the collection changes: removing an element from the middle of a `for_each` set only destroys that one resource, whereas with `count`, removing an element shifts all subsequent indices, forcing destroy/recreate of "shifted" resources. Use `count` only for simple "N identical copies" toggled by a boolean (`count = var.enabled ? 1 : 0`).
+
+**T4 — Manual out-of-band changes (drift)**
+OpenTofu only detects drift when it refreshes state (during `plan`/`apply`, or explicitly with `tofu plan -refresh-only`). At refresh time it compares real-world attributes to state: if they differ, the plan shows the change needed to bring reality back in line with config. You can accept the correction (`apply`), or adopt the manual change into config/state. Note: nothing detects drift continuously — it's only visible at plan time, which is why scheduled `refresh-only` plans in CI are a good practice.
+
+**T5 — 3 VMs with `for_each`**
+
+```hcl
+resource "aws_instance" "web" {
+  for_each      = toset(["web1", "web2", "web3"])
+  ami           = var.ami_id
+  instance_type = "t3.micro"
+
+  tags = { Name = each.key }
+}
+
+output "instance_ids" {
+  value = { for name, inst in aws_instance.web : name => inst.id }
+}
+```
+
+**T6 — `terraform_remote_state` vs outputs; recommended alternative**
+Outputs share values *within* a configuration (and to parent modules). `terraform_remote_state` is a data source that lets one *root module* read another root module's outputs from its state file. Problems with remote state: it couples configs to each other's state location, grants the consumer read access to the *entire* state (including secrets/attributes you didn't intend to share), and creates implicit ordering issues. Recommended alternatives: (a) have the consuming config look up the actual infrastructure via provider data sources (e.g., find the VPC/DB by tag or name) — decoupled and least-privilege; (b) pass values through your automation/CI pipeline as inputs; (c) for tightly coupled stacks, merge them into one root module with child modules. Reserve remote state for genuinely read-only cross-stack references.
+
+**T7 — Empty kubeconfig output from provisioner-dependent resource**
+Provisioners are a last-resort escape hatch: their side effects (e.g., `remote-exec`/`local-exec` writing a kubeconfig file) are **not recorded in state**, and functions like `file()` are evaluated at **plan time**. On the first run the file doesn't exist yet when the plan is evaluated, so the output is empty or errors; on subsequent runs it may work, making the failure flaky and order-dependent. Fixes, in order of preference:
+1. Eliminate the provisioner: render the kubeconfig with `templatefile()` from resource attributes (node IPs, cluster name, CA cert) and write it with the `local_sensitive_file` **resource** — the content is then known at plan time and tracked in state.
+2. Use a provider/data source that returns the value (e.g., an RKE2/kubernetes provider or `external` data source).
+3. If a provisioner is unavoidable, have the output reference a resource attribute (e.g., `null_resource` `triggers` or the file resource's content), never a provisioner-written file, and add explicit `depends_on` so the graph orders correctly.
+
+**T8 — `tofu import` and import blocks**
+`tofu import <ADDRESS> <ID>` pulls an existing cloud object into state so OpenTofu manages it. Limitations of the CLI command: one resource at a time, you must write the HCL by hand and guess the attributes, it can't be planned/reviewed, it mutates state immediately, and it's awkward with modules/count/for_each. Import blocks (1.5+):
+
+```hcl
+import {
+  to = aws_instance.web
+  id = "i-abc123"
+}
+```
+
+are declarative, version-controlled, participate in `plan` (you see exactly what will be imported before applying), work naturally with modules and `for_each`, and can be removed after import. `tofu plan -generate-config-out=generated.tf` can also scaffold the configuration for imported resources.
+
+**T9 — Variables: input vs output**
+A `variable` block declares an input value a caller must/can supply (with type, default, description, validation). An `output` block exports a value computed from the configuration so it's visible after apply, consumable by parent modules or `terraform_remote_state`. Inputs flow *in*, outputs flow *out*.
+
+**T10 — Providers and `tofu init`**
+A provider is a plugin that translates OpenTofu resource types into API calls (AWS, Azure, kubernetes…). `tofu init` downloads the providers pinned in the lock file, configures the backend, and prepares modules. Running `tofu plan` without `init` fails with an error like "Required plugins are not installed" / "please run tofu init" — no plan is produced.
+
+**T11 — `.terraform.lock.hcl`**
+It pins the exact provider versions and their checksums (hashes) selected at `init` time. Committing it guarantees every teammate and CI run installs the same provider binaries — reproducible plans/applies and protection against supply-chain surprises from a newly released provider version. Only `-upgrade` intentionally changes it.
+
+**T12 — `tofu destroy` and targeting**
+`tofu destroy` plans and executes destruction of all managed resources in the working directory. To destroy one resource: `tofu destroy -target=aws_instance.web["web1"]`. Caveat: `-target` also destroys resources that depend on the target, and routine use of `-target` is discouraged. (`tofu state rm` is different — it *forgets* a resource without destroying it.)
+
+**T13 — Data sources**
+A data source performs a read-only lookup of an object that already exists — either outside your control or managed by another config — e.g., `data "aws_ami" "latest" { ... }` to find the newest AMI, or `data "aws_vpc" "existing"`. Use a data source when you need to *reference* something you don't *create* here; use a managed resource when OpenTofu should create and own it.
+
+**T14 — `locals` vs `variables`**
+`variable` = external input, set per-run by callers (CLI, tfvars, env). `locals` = internal named expressions evaluated once per run; they can reference variables, other locals, and functions. Use locals for derived/computed values, DRY-ing repeated expressions (naming conventions, merged tags, computed IDs), and normalizing data. Use variables for anything a caller legitimately needs to change. Rule of thumb: if a value is never set by a caller, it's a local, not a variable.
+
+**T15 — `lifecycle` block**
+- `create_before_destroy = true`: replacement resources are created before the old ones are destroyed — avoids downtime/gaps, e.g., DNS records or an instance whose name must always exist.
+- `prevent_destroy = true`: plan/apply fails if a change would destroy the resource — guard rails for stateful, critical things like databases, S3 buckets, or the state bucket itself.
+- `ignore_changes = [attr]`: OpenTofu stops tracking drift on listed attributes — e.g., `ignore_changes = [tags["LastModified"]]` for tags a pipeline mutates, or `ami`/`user_data` when autoscaling manages replacements.
+
+**T16 — `moved` blocks**
+A `moved` block declares that a resource address changed (renamed, moved into/out of a module, module renamed):
+
+```hcl
+moved {
+  from = aws_instance.web
+  to   = module.web.aws_instance.this
+}
+```
+
+The next plan treats it as a pure address change — no destroy/create, no downtime. It makes refactoring safe, reviewable in the plan, and version-controlled, replacing the imperative `tofu state mv` CLI dance.
+
+**T17 — Dependency graph**
+OpenTofu builds a DAG of resources/modules/data sources. **Implicit dependencies** come from references: `instance_id = aws_instance.web.id` creates an edge. **Explicit dependencies** use `depends_on = [...]` when there's no referenceable value but ordering matters (e.g., an app must start after a provisioner ran). Nodes with no ordering constraint run in parallel (default `-parallelism=10`). `depends_on` serializes otherwise-parallel nodes and often encodes hidden, fragile assumptions, so use it sparingly — prefer restructuring so a real reference exists. Data sources also have a subtlety: they read at plan time, so depending on a resource created in the same apply needs `depends_on` (and causes the data to be read during apply).
+
+**T18 — Reducing 10-minute plan times (200+ resources)**
+1. **Targeted plans** (`-target=`) in CI for changed areas — fast, but risks missing drift/dependencies outside the target; never rely on it for full applies.
+2. **Split into smaller root modules/stacks** with CI change-detection so only affected stacks plan — big win, but adds cross-stack data-sharing complexity (see T6).
+3. **`-refresh=false`** when you're confident there's no drift — skips the slow API refresh; tradeoff: the plan is blind to real-world drift and may be wrong.
+4. **Reduce provider API pressure**: upgrade providers (many had slow refresh paths), remove unnecessary data sources, avoid reading huge lists (e.g., all IAM policies) — tradeoff: some lookups may be genuinely required.
+5. **Tune `-parallelism`** upward for refresh-bound plans — tradeoff: API rate limiting/throttling.
+6. **Cache providers/plugins in CI** and keep state in a low-latency backend — small but free wins.
+7. Run a scheduled `refresh-only` plan for drift detection instead of paying refresh cost on every PR plan.
+
+**T19 — State locking**
+Backends lock state during write operations (local: `.terraform.tflock.info`; S3+DynamoDB: a lock item in the DynamoDB table; OpenTofu also supports native S3 locking via `use_lockfile`). The lock prevents two concurrent applies from corrupting state. If a CI runner dies mid-apply, the lock may persist and subsequent runs fail with "Error acquiring the state lock", showing the lock ID and metadata. Recovery: first **verify nothing is actually still running** (check CI, cloud console), back up the state, then `tofu force-unlock <LOCK_ID>` (or delete the DynamoDB lock item / lock file as a last resort). Risks: force-unlocking while another process *is* writing can corrupt or fork state — two writers interleaving on the same state file is the worst-case scenario. Re-run a plan immediately after unlocking to assess any half-applied changes.
+
+**T20 — Migrating local state to S3 + DynamoDB locking**
+1. **Back up**: copy `terraform.tfstate` somewhere safe (and ensure it's not committed to git).
+2. **Declare the backend**:
+   ```hcl
+   terraform {
+     backend "s3" {
+       bucket         = "my-tofu-state"
+       key            = "prod/network.tfstate"
+       region         = "eu-west-1"
+       dynamodb_table = "tofu-locks"
+       encrypt        = true
+     }
+   }
+   ```
+   (Bucket and DynamoDB table must pre-exist; enable bucket versioning.)
+3. **Run `tofu init`** — it detects the backend change and prompts: "Do you wish to migrate state to 's3'?" Answer yes. It copies the existing state (and any workspace states) to the S3 key; the local file is left in place as a leftover.
+4. **Verify**: `tofu state list` shows the same resources; the S3 object exists; and critically, `tofu plan` shows **no changes** — an empty plan proves the remote state matches reality and nothing was lost.
+5. **Clean up**: archive/delete the local state file, add `*.tfstate*` to `.gitignore`, and confirm locking works (a lock item appears in DynamoDB during an apply; a second concurrent run fails with a lock error).
+Note: OpenTofu also supports S3-native locking (`use_lockfile = true`) as the modern replacement for the DynamoDB lock table.
+
+---
+
+# Ansible
+
+**A1 — Playbook vs role vs task**
+A **task** is a single action (one module call). A **playbook** is a YAML file containing one or more plays that map hosts to tasks/roles. A **role** is a reusable, structured bundle (tasks, handlers, vars, defaults, templates, files, meta) that packages functionality — e.g., `roles/nginx` — and is invoked from a playbook.
+
+**A2 — `ansible_facts`**
+Facts are host data gathered automatically by the `setup` module at play start (unless `gather_facts: false`). Access via the flat variables or the dict: `{{ ansible_facts['os_family'] }}` or `{{ ansible_os_family }}` (e.g., `Debian`, `RedHat`).
+
+**A3 — `command` vs `shell` vs `raw`**
+- `command`: runs the binary directly, **no shell** — no pipes, redirects, `$VARS`, globs. Safest and default choice; idempotency via `creates:`/`changed_when:`.
+- `shell`: runs through `/bin/sh` — supports pipes, redirects, env expansion. Use only when shell features are needed.
+- `raw`: executes a command over SSH without Python, no module payload — for network devices or bootstrapping Python onto a bare host. Use `command` by default, `shell` when needed, `raw` only when Python isn't there.
+
+**A4 — Idempotency**
+A task is idempotent if repeated runs converge to the same end state without side effects. Modules check current state and report `changed` only when a change was needed. Idempotent: `ansible.builtin.copy: content="x" dest=/etc/motd` (writes only if different). **Not** idempotent: `ansible.builtin.shell: echo "line" >> /etc/motd` (appends on every run). Non-idempotent `command`/`shell` tasks should be tamed with `creates:`, `removes:`, or `changed_when:`.
+
+**A5 — OS-conditional package install (single file)**
+
+```yaml
+- name: Install htop on Debian family
+  ansible.builtin.apt:
+    name: htop
+    state: present
+  when: ansible_facts['os_family'] == "Debian"
+
+- name: Install EPEL on RedHat family
+  ansible.builtin.yum:
+    name: epel-release
+    state: present
+  when: ansible_facts['os_family'] == "RedHat"
+
+- name: Install htop on RedHat family
+  ansible.builtin.package:
+    name: htop
+    state: present
+  when: ansible_facts['os_family'] == "RedHat"
+```
+
+(A cleaner variant: map packages per OS family in vars and use one `package` task with `with_items`.)
+
+**A6 — Variable precedence**
+Lowest → highest (condensed official order):
+1. **role defaults** (`defaults/main.yml`) — always lose
+2. inventory `group_vars` (all → specific groups)
+3. inventory `host_vars`
+4. playbook `group_vars` / `host_vars`
+5. host facts / cached facts
+6. play `vars`, `vars_files`, `vars_prompt`
+7. role `vars/main.yml`
+8. block vars → task vars
+9. `include_vars` (loaded at runtime)
+10. `set_fact` / registered vars
+11. role and `include_role` params
+12. **extra vars (`-e`)** — always win
+
+So: `group_vars` beat role defaults; `set_fact` beats nearly everything except role params and `-e`.
+
+**A7 — RKE2: 3 servers first, then 47 agents**
+Inventory:
+
+```ini
+[rke2_servers]
+srv01
+srv02
+srv03
+
+[rke2_agents]
+agent[01:47]
+
+[rke2:children]
+rke2_servers
+rke2_agents
+```
+
+Play structure:
+
+```yaml
+- name: Bootstrap RKE2 servers (control plane)
+  hosts: rke2_servers
+  serial: 1                 # one at a time for quorum safety
+  roles: [rke2_server]
+  post_tasks:
+    - name: Wait for API server
+      ansible.builtin.wait_for:
+        port: 6443
+        delay: 10
+        timeout: 300
+
+- name: Fetch join token once
+  hosts: rke2_servers[0]
+  tasks:
+    - name: Read node token
+      ansible.builtin.command: cat /var/lib/rancher/rke2/server/node-token
+      register: rke2_token
+      changed_when: false
+
+- name: Deploy RKE2 agents in waves
+  hosts: rke2_agents
+  serial: 10                # batch size; 47 nodes roll in 5 waves
+  tasks:
+    - name: Install and join agent
+      ansible.builtin.include_role:
+        name: rke2_agent
+      vars:
+        rke2_server_url: "https://srv01:9345"
+        rke2_token: "{{ hostvars['srv01']['rke2_token'].stdout }}"
+    - name: Wait for kubelet to accept connections
+      ansible.builtin.wait_for:
+        port: 10250
+        timeout: 300
+```
+
+Key points: separate inventory groups for servers/agents, `serial` for ordered/batched rollout, `wait_for` (plus `until`/`retries` on registration checks) as readiness gates before the next batch proceeds.
+
+**A8 — ansible-vault and encrypting a single variable**
+Vault encrypts files or strings with AES. To encrypt one variable inside an otherwise-plaintext vars file:
+
+```bash
+ansible-vault encrypt_string 'S3cr3tP@ss' --name 'db_password'
+```
+
+Paste the resulting block into the vars file:
+
+```yaml
+db_password: !vault |
+  $ANSIBLE_VAULT;1.2;AES256;...
+```
+
+Run playbooks with `--ask-vault-pass` or `--vault-password-file=~/.vault_pass`.
+
+**A9 — Inventory**
+The inventory defines the hosts (and groups/vars) Ansible manages. **Static**: a hand-maintained INI or YAML file. **Dynamic**: an inventory plugin/script that queries an external source (AWS `aws_ec2`, GCP, CMDB, Kubernetes) at run time, so hosts stay automatically in sync with reality.
+
+**A10 — Ad-hoc disk space check**
+
+```bash
+ansible webservers -m ansible.builtin.command -a "df -h"
+```
+
+(or `-m shell` if you need pipes, e.g., `df -h | grep /$`).
+
+**A11 — Handlers**
+A handler is a task triggered by `notify` from a task that *changed*, and it runs **once at the end of the play** even if notified by multiple tasks — ideal for "restart service after config change." Unlike regular tasks they're event-driven and deduplicated. Trigger with `notify: restart nginx`; force mid-play execution with `meta: flush_handlers`.
+
+**A12 — `ansible.cfg`**
+Per-project (or global) configuration. Common settings under `[defaults]`: `inventory = ./inventory`, `remote_user`, `private_key_file`, `host_key_checking = False`, `forks`, `roles_path`, `vault_password_file`, `pipelining = True`, `callbacks_enabled`. It lets a repo ship its own sane defaults so `ansible-playbook` "just works" from the checkout.
+
+**A13 — `register`**
+`register` saves a task's result object into a variable for later use:
+
+```yaml
+- name: Check service
+  ansible.builtin.command: systemctl is-active nginx
+  register: svc
+  changed_when: false
+
+- name: Start if inactive
+  ansible.builtin.service:
+    name: nginx
+    state: started
+  when: svc.stdout != "active"
+```
+
+Useful fields: `.rc`, `.stdout`, `.stderr`, `.changed`, `.failed`; with loops, `.results`.
+
+**A14 — `include_tasks` vs `import_tasks`**
+- `import_tasks`: **static**, processed at parse time — the imported tasks appear in the play as if written inline. `when` on the import is evaluated once and inherited by all tasks; tags on the import apply to all inner tasks; imported tasks can be notified as handlers; loops are **not** allowed on the import statement.
+- `include_tasks`: **dynamic**, processed at runtime when reached. Supports loops over the include and runtime-computed file names; `when` on the include is re-evaluated for each included task; tags apply only to the include task itself.
+
+Use `import_tasks` for static structure (better `--list-tags`/`--start-at-task` behavior), `include_tasks` when the file name or inclusion must be decided at runtime or you need to loop over includes.
+
+**A15 — Ansible Galaxy and `requirements.yml`**
+Galaxy is the public hub for roles and collections (also supports git URLs and tarballs). `requirements.yml`:
+
+```yaml
+roles:
+  - name: geerlingguy.nginx
+    version: 3.1.0
+  - name: rke2_agent
+    src: https://git.example.com/ansible/rke2-agent.git
+    scm: git
+
+collections:
+  - name: community.general
+  - name: kubernetes.core
+```
+
+Install with `ansible-galaxy install -r requirements.yml` (roles) and `ansible-galaxy collection install -r requirements.yml` (collections); pin versions for reproducible builds.
+
+**A16 — Connection plugins**
+Connection plugins define how Ansible reaches a host. `ssh` (default): OpenSSH to standard hosts — use for normal Linux/Unix. `local`: executes on the control node itself — for localhost/control-node tasks. `network_cli`: a CLI-scraping session for network devices (switches/routers) that lack Python — handles prompts, paging, and `ansible_network_os` (ios, eos, nxos…). Others: `paramiko_ssh`, `winrm` (Windows), `docker`, `kubernetes.core.k8s`. Set per host via the `ansible_connection` variable.
+
+**A17 — `delegate_to` and `run_once`**
+`delegate_to` runs a task on a different host than the one the play loop is on, while still using the current host's variables/facts. `run_once` executes the task on only the first host of the batch (results still visible to all via `hostvars`). Classic pattern — gather data from a remote host, then act once from the control node:
+
+```yaml
+- name: Get primary DB endpoint from the DB host
+  ansible.builtin.command: cat /etc/db/primary_endpoint
+  register: db_ep
+  delegate_to: db-primary
+  run_once: true
+  changed_when: false
+
+- name: Update DNS record from control node (once)
+  community.general.dns_record:
+    ...
+  delegate_to: localhost
+  run_once: true
+  vars:
+    endpoint: "{{ hostvars[groups['db'][0]]['db_ep'].stdout }}"
+```
+
+**A18 — Speeding up runs on 500 hosts (30+ min)**
+1. **Increase `forks`** (default 5 → 20–50): parallelizes across hosts nearly linearly; tradeoff: control-node CPU/memory and pressure on targets/network.
+2. **SSH pipelining** (`pipelining = True`): removes the SFTP temp-file round trip per module; tradeoff: requires sudoers without `requiretty` (rarely an issue on modern systems).
+3. **Fact caching** (`gathering = smart` + `cache_plugin = jsonfile`/Redis): skips fact gathering for hosts cached recently; tradeoff: facts can be stale — need a refresh cadence or `refresh_facts` on demand.
+4. **Mitogen strategy plugin** (or similar accelerators): 2–4× faster execution via fewer SSH round trips; tradeoff: third-party dependency, occasional incompatibility with newer Ansible versions or unusual modules.
+5. Also: `gather_facts: false` where facts aren't needed, prefer modules over `shell`, use `async` for long tasks, `strategy: free` where ordering doesn't matter, and SSH `ControlPersist`.
+
+**A19 — Jinja2 templating**
+`{{ }}` prints an expression's value; `{% %}` contains statements (`for`, `if`, `set`, macros); `{# #}` is a comment (not rendered). Template (`upstream.conf.j2`):
+
+```jinja
+upstream app_backend {
+{% for backend in backends %}
+    server {{ backend.address }}:{{ backend.port | default(8080) }}
+           max_fails=3 fail_timeout=10s;  {# health: {{ backend.name }} #}
+{% endfor %}
+}
+```
+
+With health-check comments driven by data:
+
+```jinja
+upstream app_backend {
+{% for b in backends %}
+    server {{ b.address }}:{{ b.port }};  # health: {{ 'passing' if b.healthy | default(true) else 'FAILING - consider disabling' }}
+{% endfor %}
+}
+```
+
+Rendered with `template:` (idempotent) plus a `notify` handler to reload nginx.
+
+**A20 — Zero-downtime rolling deployment (20 servers)**
+
+```yaml
+- name: Rolling deploy
+  hosts: webservers
+  serial: 5                 # 4 batches of 5 out of 20
+  max_fail_percentage: 0    # abort everything on any failure
+  tasks:
+    - name: Deploy batch with rollback on failure
+      block:
+        - name: Deregister from load balancer
+          community.general.haproxy:
+            state: disabled
+            backend: app_pool
+            host: "{{ inventory_hostname }}"
+          delegate_to: "{{ groups['lbs'][0] }}"
+
+        - name: Drain existing connections
+          ansible.builtin.wait_for:
+            timeout: 30
+
+        - name: Deploy new release (symlink + files)
+          ansible.builtin.include_role:
+            name: app_deploy
+
+        - name: Restart application service
+          ansible.builtin.service:
+            name: app
+            state: restarted
+
+        - name: Health check
+          ansible.builtin.uri:
+            url: "http://{{ ansible_host }}:8080/health"
+            status_code: 200
+          register: hc
+          until: hc.status == 200
+          retries: 10
+          delay: 5
+
+        - name: Re-register with load balancer
+          community.general.haproxy:
+            state: enabled
+            backend: app_pool
+            host: "{{ inventory_hostname }}"
+          delegate_to: "{{ groups['lbs'][0] }}"
+
+      rescue:
+        - name: Roll back to previous release
+          ansible.builtin.include_role:
+            name: app_deploy
+          vars:
+            app_release: "{{ app_previous_release }}"
+
+        - name: Restart previous version
+          ansible.builtin.service:
+            name: app
+            state: restarted
+
+        - name: Fail the play — remaining batches will not run
+          ansible.builtin.fail:
+            msg: "Batch failed on {{ inventory_hostname }}; rolled back."
+```
+
+Key mechanics: `serial: 5` limits blast radius to one batch; LB deregister/drain before deploy and re-register only after a passing `uri` health check (`until`/`retries`/`delay`); `block/rescue` redeploys the previous release (kept via a symlink to the prior version directory) and keeps the node out of rotation; `max_fail_percentage: 0` (or `any_errors_fatal: true`) stops subsequent batches so a bad release never rolls out fully.

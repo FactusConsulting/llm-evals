@@ -1,0 +1,248 @@
+# Networking
+
+**N1 — L2 vs L3 switch**
+A Layer 2 switch forwards frames based on MAC addresses (MAC learning, flooding, STP) and cannot route between subnets/VLANs. A Layer 3 switch additionally has routing capability: SVIs (switched virtual interfaces) per VLAN, a routing table, static/dynamic routing, and hardware ASIC forwarding of packets between subnets. L3 switch = switch + router in one chassis, typically used as the distribution/core layer.
+
+**N2 — 10.0.5.37/20**
+/20 = 255.255.240.0. Block size in the 3rd octet is 16 (240 = 11110000₂). Third octet 5 falls in the 0–15 block.
+- Network address: **10.0.0.0/20**
+- Broadcast address: **10.0.15.255**
+- Usable hosts: 10.0.0.1 – 10.0.15.254 (4094 hosts)
+
+**N3 — TCP three-way handshake**
+1. Client → Server: SYN (seq=x)
+2. Server → Client: SYN-ACK (seq=y, ack=x+1)
+3. Client → Server: ACK (ack=y+1); both sides ESTABLISHED.
+
+If the final ACK is lost: the client is already ESTABLISHED, but the server stays in SYN-RECV and retransmits the SYN-ACK with exponential backoff (limited retries). If the client sends data, that data carries the ACK implicitly and completes the handshake. If nothing is sent, the server's half-open connection eventually times out and is purged. (This half-open state is what SYN floods exploit; syncookies mitigate it.)
+
+**N4 — SNAT vs DNAT**
+- **SNAT** rewrites the *source* IP (POSTROUTING). Use case: many internal hosts sharing one public IP for outbound internet access — `iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE`.
+- **DNAT** rewrites the *destination* IP/port (PREROUTING). Use case: exposing an internal service — `iptables -t nat -A PREROUTING -p tcp --dport 443 -j DNAT --to-destination 10.0.0.5:8443` (port forwarding / load-balancer VIP).
+
+**N5 — Certificate name mismatch causes**
+1. Connecting by IP address or a name not listed in the cert's SAN (CN alone is insufficient).
+2. Wildcard depth mismatch — `*.example.com` does not match `a.b.example.com`.
+3. DNS/load balancer points to a different backend/vhost that serves its default certificate.
+4. Missing SNI (old client/proxy stripping it), so the server returns a default cert.
+5. Simple typo in the hostname, or cert issued for a different domain entirely.
+
+**N6 — VLAN vs VxLAN**
+- **VLAN**: L2 segmentation via 802.1Q tag inside Ethernet frames; 12-bit ID → max 4094 VLANs; requires L2 connectivity (or long-distance L2 stretching with STP risk) between endpoints.
+- **VxLAN**: overlay that tunnels L2 frames over an L3 IP/UDP underlay (UDP port 4789) between VTEPs; 24-bit VNI → ~16M segments; underlay uses normal L3 routing/ECMP.
+
+Choose VxLAN when: large multi-tenant scale (>4094 segments), spine-leaf data center fabrics, stretched L2 across data centers without extending STP, or SDN environments (EVPN-VXLAN).
+
+**N7 — Asymmetric routing fix with PBR**
+Cause: Linux consults a single global routing table; the default route points out eth0, so replies sourced from 192.168.1.5 follow the default route via 10.0.0.1 instead of egressing eth1 (asymmetric path; also trips rp_filter).
+
+Fix with policy-based routing:
+```bash
+echo "200 eth1_tbl" >> /etc/iproute2/rt_tables
+ip route add 192.168.1.0/24 dev eth1 src 192.168.1.5 table eth1_tbl
+ip route add default via <eth1-gateway> dev eth1 table eth1_tbl
+ip rule add from 192.168.1.5/32 lookup eth1_tbl priority 100
+```
+Also set `net.ipv4.conf.all.rp_filter=2` (loose) if asymmetric flows are unavoidable, and persist the rules/routes (e.g., in `/etc/networkd-dispatcher`, ifcfg files, or a network manager).
+
+**N8 — BGP best-path selection (in order)**
+1. Highest **Weight** (Cisco-local, not advertised)
+2. Highest **LOCAL_PREF**
+3. Locally originated route (network/aggregate) preferred
+4. Shortest **AS_PATH**
+5. Lowest **Origin** (IGP < EGP < Incomplete)
+6. Lowest **MED** (among same-neighbor-AS routes)
+7. **eBGP over iBGP**
+8. Lowest IGP metric to the next hop
+9. Oldest eBGP route (stability)
+10. Lowest router ID, then lowest neighbor IP / cluster list length
+
+**N9 — VxLAN over IPsec MTU math (physical MTU 1500)**
+- VxLAN overhead: outer Ethernet 14 + outer IPv4 20 + UDP 8 + VXLAN header 8 = **50 bytes** → inner effective MTU = 1500 − 50 = **1450**.
+- IPsec ESP tunnel mode (AES-GCM): outer IP 20 + ESP header 8 + IV 8 + ICV 16 = **52 bytes** → inner MTU ≈ 1450 − 52 = **1398**.
+- With AES-CBC + HMAC-SHA1 (IV 16 + padding + 20-byte ICV), overhead is ~70–80 bytes → inner MTU ≈ **1370–1380**.
+
+Practical answer: set the inner interface MTU to ~1350–1380 (1350 is a safe default), or raise the physical MTU to ≥1600. Ensure PMTUD works or clamp TCP MSS (~1350) to avoid black-holing.
+
+**N10 — ARP and Gratuitous ARP**
+ARP resolves an IPv4 address to a MAC address on the local broadcast domain (broadcast "who has X?", unicast reply). A **gratuitous ARP** is an unsolicited announcement (sender IP = target IP) used to update/refresh other hosts' ARP caches. It solves the **stale ARP cache** problem during IP failover — e.g., a VIP moving to a standby node (VRRP/keepalived) or NIC failover — so traffic immediately follows the new owner.
+
+**N11 — Public vs private IP**
+Public IPs are globally unique and routable on the internet, allocated by IANA/RIRs/ISPs. Private IPs are for internal use only, not routable on the internet, and require NAT to reach public networks. RFC 1918 ranges:
+- 10.0.0.0/8
+- 172.16.0.0/12
+- 192.168.0.0/16
+
+**N12 — DNS record types**
+DNS is the hierarchical, distributed system resolving names to resources. **A** record: name → IPv4 address. **AAAA** record: name → IPv6 address. **CNAME**: alias → canonical name (resolution follows the target); cannot coexist with other records on the same name and cannot be used at a zone apex.
+
+**N13 — DHCP DORA**
+DHCP auto-assigns IP configuration (address, mask, gateway, DNS, lease). DORA:
+1. **Discover** — client broadcasts a DHCPDISCOVER.
+2. **Offer** — server(s) reply with a proposed address/lease.
+3. **Request** — client broadcasts a DHCPREQUEST for the chosen offer.
+4. **Acknowledge** — server confirms with DHCPACK; client may ARP-check for conflicts, then uses the lease (renews at T1 = 50% of lease).
+
+**N14 — Hub vs switch vs router**
+- **Hub** — OSI Layer 1: repeats every bit out all ports; one collision domain; obsolete.
+- **Switch** — OSI Layer 2: forwards frames by MAC table; per-port collision domains; full-duplex.
+- **Router** — OSI Layer 3: forwards packets between networks by IP, TTL decrement, routing tables.
+
+**N15 — Half vs full duplex**
+Half-duplex: send *or* receive at a time over a shared medium; requires CSMA/CD collision handling. Full-duplex: simultaneous transmit and receive over dedicated pairs; no collisions. Modern switched Ethernet is **full-duplex** (auto-negotiated); hubs and half-duplex are legacy.
+
+**N16 — TTL and traceroute**
+TTL is decremented by every router; at 0 the packet is dropped and the router returns ICMP "Time Exceeded." This prevents routing loops. Traceroute exploits it: it sends probes with TTL=1, 2, 3…; each hop's ICMP Time Exceeded message reveals that hop's address; the final destination responds with ICMP Port Unreachable (UDP probes) or Echo Reply (ICMP probes), marking the end of the path.
+
+**N17 — NAT gateway types**
+A NAT gateway translates between private and public addressing at a network boundary.
+- **Static NAT**: fixed 1:1 mapping of one private IP to one public IP (always-reachable internal server).
+- **Dynamic NAT**: private IPs mapped on demand to a pool of public IPs (many-to-many, limited by pool size).
+- **PAT (NAT overload)**: many private IPs share one public IP, distinguished by translated source ports — the standard home/cloud outbound NAT.
+
+**N18 — ECMP**
+ECMP installs multiple equal-cost next hops for a prefix; packets are distributed across them by hashing flow keys. Common hashing: 2-tuple (src/dst IP), 5-tuple (src/dst IP, src/dst port, protocol), plus resilient/consistent hashing or flowlet-based schemes to avoid rehash disruption. Problems: per-flow hashing gives poor balance with a few elephant flows; member failure rehashes and can break flows; and **asymmetric routing** — forward and return paths take different routers — breaks **stateful firewalls**, which see only one direction of a flow and drop the traffic. Mitigations: symmetric hashing, firewall state synchronization, or routing design that funnels both directions through the same firewall.
+
+**N19 — TCP window vs BDP**
+Throughput is bounded by `window / RTT`, not by link bandwidth. If BDP is 10MB but the window caps at 64KB, the sender must stop and wait for ACKs constantly: e.g., with a 100ms RTT, max throughput = 64KB / 0.1s ≈ 640KB/s (~5 Mbps) no matter the link speed. Latency appears high because the pipe is chronically underfilled/queued, and there are no drops because the sender never saturates the path.
+
+**TCP window scaling (RFC 1323/7323)** fixes this: the 16-bit header window is multiplied by a scale factor (up to 2¹⁴) negotiated in the SYN/SYN-ACK, allowing windows up to ~1GB. On Linux: `net.ipv4.tcp_window_scaling=1` (default on) plus raised buffers — `net.core.rmem_max`/`wmem_max` and `net.ipv4.tcp_rmem`/`tcp_wmem` — so autotuning can reach the BDP.
+
+**N20 — 802.1Q trunks and Linux sub-interfaces**
+A trunk port carries frames from multiple VLANs, each identified by a 4-byte 802.1Q tag inserted after the source MAC: TPID `0x8100` + TCI (3 bits PCP priority, 1 bit DEI, 12 bits VLAN ID). Untagged frames belong to the *native* VLAN. Tagged frames are 4 bytes larger (MTU 1504).
+
+Linux config (single NIC on VLANs 10/20/30):
+```bash
+modprobe 8021q
+ip link add link eth0 name eth0.10 type vlan id 10
+ip link add link eth0 name eth0.20 type vlan id 20
+ip link add link eth0 name eth0.30 type vlan id 30
+ip addr add 10.0.10.5/24 dev eth0.10   # repeat per VLAN
+ip link set eth0.10 up                  # repeat per VLAN
+```
+(Or persist via netplan/NetworkManager.) Wire format: `| DA | SA | 0x8100 | PCP|DEI|VID | EtherType | payload | FCS |`.
+
+---
+
+# Linux
+
+**L1 — Hard link vs symlink**
+A **hard link** is another directory entry referencing the *same inode* — identical file data, link count incremented; file survives deletion of the original name; cannot cross filesystems or link directories. A **symlink** is a separate inode containing a *path*; can cross filesystems and point to directories; dangles (broken) if the target is removed.
+
+**L2 — Find files >100MB under /var/log**
+```bash
+sudo find /var/log -type f -size +100M -exec ls -lh {} +
+# or: sudo du -ahx /var/log | sort -rh | head -20
+```
+
+**L3 — D state**
+State D = **uninterruptible sleep**: the task is blocked inside a syscall (typically disk/NFS/FUSE I/O or a driver lock) and will not process signals. `kill -9` will **not** kill it — SIGKILL stays pending until the syscall returns. Diagnosis: `cat /proc/<pid>/stack`, `cat /proc/<pid>/wchan`, kernel `hung_task` messages in dmesg. Resolution is fixing the underlying storage/NFS issue or rebooting.
+
+**L4 — cgroups v1 vs v2**
+v1 exposes a separate hierarchy per controller (cpu, memory, blkio…), leading to inconsistent views and complex delegation. v2 uses a **single unified hierarchy**, controllers enabled top-down, no internal-process constraint, and adds PSI pressure metrics. systemd prefers **v2** for its coherent accounting, safe delegation to user sessions/containers, and simpler model. Check with `stat -fc %T /sys/fs/cgroup` (`cgroup2fs` = v2).
+
+**L5 — nftables vs iptables**
+nftables is the modern frontend to netfilter: unified syntax across IPv4/IPv6/ARP/bridge, sets and maps, atomic rule updates, fewer netlink round trips, and an internal VM instead of hardcoded matches. iptables is the legacy xtables tool. Both hook into the same netfilter hooks, so they can coexist: legacy iptables uses `ip_tables`/`x_tables` kernel modules, while `iptables-nft` translates iptables syntax onto nftables. Rules from both are evaluated according to hook priority — mixing them is possible but discouraged; pick one (nftables).
+
+**L6 — df shows 100% but du totals less**
+Most likely: **deleted-but-open files** — a process holds an FD to a removed file, so the inode/space isn't freed until the process exits. Find with `lsof +L1` (or `lsof | grep deleted`); fix by restarting the process or truncating via `/proc/<pid>/fd/<n>`. Other causes: files hidden under mounted filesystems (du doesn't descend into mounts by default) and sparse-file accounting differences.
+
+**L7 — Boot process (UEFI → systemd)**
+1. **UEFI firmware**: POST, initializes hardware, consults NVRAM boot entries (optionally Secure Boot verifies signatures via shim).
+2. **Bootloader** (GRUB2 EFI / systemd-boot): loads the kernel image and **initramfs** into memory, passes cmdline.
+3. **Kernel**: decompresses, initializes core subsystems and drivers, mounts initramfs as root, starts its init (`/init`).
+4. **initramfs**: minimal userspace that loads storage/crypto drivers, unlocks LUKS, assembles LVM/RAID/md, then locates and mounts the **real root** filesystem.
+5. **switch_root**: kernel/initramfs pivots to the real root and execs **systemd** (PID 1).
+6. **systemd**: reads `default.target` (e.g., graphical.target), resolves unit dependencies, mounts remaining filesystems (fstab), starts services in parallel, then getty/display manager.
+
+**L8 — Low available memory despite buff/cache, OOM**
+`available` = free memory + *reclaimable* cache — not all buff/cache is reclaimable: **tmpfs/shmem pages count as buff/cache but cannot be reclaimed** (only swapped), dirty pages under writeback can't be dropped immediately, and some kernel slab is pinned. If 60GB is anonymous process memory (heap) and the 15GB of cache is largely tmpfs/dirty, only ~1GB is truly available → the OOM killer fires when an allocation can't be satisfied.
+
+Key tunables: `vm.swappiness` (swap vs. reclaim cache), `vm.min_free_kbytes` and `vm.watermark_scale_factor` (reclaim thresholds), `vm.overcommit_memory`/`overcommit_ratio` (commit policy), `vm.vfs_cache_pressure`, `vm.dirty_ratio`/`dirty_background_ratio`, per-process `oom_score_adj`, and THP settings (memory bloat). Also check for a memory leak — sustained anon growth is the real root cause.
+
+**L9 — ip netns**
+`ip netns` manages named **network namespaces**: `ip netns add foo`, `ip netns exec foo ip addr`, `ip netns list` (backed by bind mounts in `/var/run/netns`). Container runtimes (Docker, containerd/Kubernetes CNI) create a per-container/pod netns via `clone(CLONE_NEWNET)`, wire it to the host with a **veth pair** (one end in the container, other in a bridge/host), and configure interfaces, routes, and NAT inside it. `nsenter --net` achieves the same for debugging.
+
+**L10 — SIGTERM vs SIGKILL vs SIGQUIT**
+- **SIGTERM (15)**: "please terminate gracefully"; **catchable** — process can clean up.
+- **SIGKILL (9)**: immediate kernel-enforced termination; **not catchable, blockable, or ignored**.
+- **SIGQUIT (3)**: default terminates the process with a **core dump**; **catchable** (e.g., JVM dumps threads on SIGQUIT).
+
+Catchable: SIGTERM and SIGQUIT. Not catchable: SIGKILL.
+
+**L11 — stdio streams and redirection**
+stdin (fd 0) = input, stdout (fd 1) = normal output, stderr (fd 2) = errors. Redirect stderr to a file while stdout stays on the terminal:
+```bash
+command 2> error.log
+```
+(`2>>` appends; `command > out.log 2>&1` merges both into a file.)
+
+**L12 — chmod 755**
+Digits are octal for **user, group, other**; each sums read=4, write=2, execute=1. 755 = `rwxr-xr-x`: owner read/write/execute; group and others read/execute (no write). Typical for directories and executables/scripts that others may run but not modify.
+
+**L13 — root vs sudo user**
+Root is UID 0 with unrestricted kernel-level access (bypasses DAC; only LSMs like SELinux still apply). A sudo user is a normal account that escalates per-command under the sudoers policy — commands are logged, no shared root password, and least-privilege rules (e.g., only specific commands) can be granted. Sudo is preferred for auditability and accountability.
+
+**L14 — Package managers**
+A package manager installs, upgrades, removes, and tracks software packages and their dependencies from repositories. Debian/Ubuntu: **apt** (dpkg backend, .deb). RHEL/Fedora: **dnf** (yum on older EL; rpm backend, .rpm).
+
+**L15 — /etc/fstab**
+Static table of filesystems to mount at boot (device/UUID, mountpoint, type, options, dump, fsck pass), processed by systemd mount units. A misconfigured entry can hang or fail the boot, dropping the system into **emergency mode**. Mitigations: use UUIDs, `nofail`/`x-systemd.*` options for non-critical mounts, and validate with `mount -a` or `findmnt --verify` before rebooting.
+
+**L16 — LVM**
+LVM abstracts physical storage into flexible volumes:
+- **PV** (physical volume): disk/partition initialized with `pvcreate`.
+- **VG** (volume group): pool aggregating PVs (`vgcreate`).
+- **LV** (logical volume): carved from the VG, formatted and mounted (`lvcreate`).
+
+Extend online:
+```bash
+# if VG needs space: pvcreate /dev/sdc && vgextend vgdata /dev/sdc
+lvextend -r -L +20G /dev/vgdata/lvapp   # -r resizes the FS too
+# xfs: xfs_growfs <mountpoint>; ext4: resize2fs (if not using -r)
+```
+
+**L17 — I/O schedulers**
+The scheduler orders/dispatches block requests per queue (multiqueue era: per-CPU hardware queues).
+- **mq-deadline**: sorts by read/write deadlines with batching; low overhead, good default for SSDs and general servers/databases.
+- **bfq**: budget fair queuing per process; excellent interactivity/fairness on slow or rotational disks; higher CPU overhead.
+- **none**: passthrough; best for fast NVMe (device-internal scheduling) or hardware RAID arrays that do their own scheduling.
+
+Change at runtime:
+```bash
+cat /sys/block/sda/queue/scheduler
+echo bfq > /sys/block/sda/queue/scheduler
+```
+Persist via a udev rule (`ACTION=="add|change", KERNEL=="nvme0n1", ATTR{queue/scheduler}="none"`) or a tuned profile.
+
+**L18 — High load, low CPU**
+Linux load average = number of **runnable (R) + uninterruptible (D)** tasks, averaged over 1/5/15 min — unlike classic Unix, it includes tasks blocked on disk/NFS I/O. So high load with low CPU usually means tasks stuck in D state waiting on storage.
+
+Diagnosis:
+- `vmstat 1`: `r` (run queue vs. core count → CPU), `b` (blocked), `wa` (I/O wait).
+- `iostat -x 1`: high `%util`, large `await` → disk bottleneck.
+- `pidstat -d 1` / `iotop`: which processes do I/O; `ps -eo pid,stat,wchan` for D-state tasks; `/proc/<pid>/stack` and dmesg `hung_task` messages.
+- If `wa` is low but `b` is high: NFS/network storage — check `sar -n DEV 1`, `ss -s`, retransmit counters, mount health.
+- High `r` with high `%user/%sys` and load ≈ cores → genuine CPU saturation (`mpstat -P ALL 1`, `pidstat -u`).
+
+**L19 — SELinux MAC**
+SELinux implements **mandatory access control**: every process and object carries a security context (user:role:type), and type-enforcement rules allow only explicitly permitted interactions — deny by default, layered on top of DAC.
+- **Enforcing**: violations are logged *and* blocked.
+- **Permissive**: violations logged only (useful for policy debugging).
+- **Disabled**: SELinux off entirely; filesystem labels aren't maintained (relabel required when re-enabling).
+
+Troubleshooting a daemon failing to bind a non-standard port:
+```bash
+getenforce
+ausearch -m AVC -ts recent          # look for denied { name_bind }
+semanage port -l | grep http_port_t # current port assignments
+semanage port -a -t http_port_t -p tcp 8080   # add the port to the type
+```
+Alternatively `audit2allow` to generate a custom policy module (after verifying the AVC isn't a real attack/break-in).
+
+**L20 — Page faults and THP**
+On a memory access with an invalid/absent PTE, the MMU raises a page fault; the kernel finds the VMA, checks permissions, and populates the mapping.
+- **Minor fault**: the page is already in memory (page-cache hit, lazily mapped page, or COW copy) — resolved without disk I/O.
+- **Major fault**: the page must be fetched from disk (swap-in or file read) — expensive, causes latency.
+
+**THP** lets the kernel back regions with 2MB huge pages transparently, reducing TLB misses and page-table overhead for large memory-bound workloads. Downsides: latency spikes from compaction/defrag and khugepaged, memory bloat (a 2MB page for sparse access), and worse swap behavior. Disable it for latency-sensitive services (many databases — e.g., MongoDB, Oracle, Redis — recommend `never`): boot param `transparent_hugepage=never` or `madvise` mode via `/sys/kernel/mm/transparent_hugepage/enabled`. Keep it enabled for throughput-oriented, large-working-set HPC-style apps.

@@ -1,0 +1,51 @@
+## Blocking
+
+**1. The JWT secret is generated at process startup (`init()` in `auth/jwt.go`)**
+- Every restart invalidates every outstanding token.
+- Any multi-instance or rolling deployment will have instances with *different* secrets — a token issued by instance A fails validation on instance B.
+- The secret must come from configuration or a secret manager, with startup failing hard if it's absent. Related: `rand.Read`'s error is discarded; on failure `jwtSecret` remains 32 zero bytes — a publicly known key. Handle the error.
+- Package-level mutable secret state also makes the package untestable — there's no way to inject a known key.
+
+**2. No revocation or invalidation story**
+- Stateless 24-hour tokens mean logout, password change, account disablement, and role changes all leave previously issued tokens fully valid for up to a day. A demoted admin keeps `role=admin` until expiry.
+- What's the mechanism — short access TTL plus refresh, a denylist, or token versioning? If none, 24h is far too long for an access token.
+
+**3. `GenerateRefreshToken` has no consumer, storage, or rotation**
+- The function produces entropy and returns it; nothing in the diff persists it, binds it to a user, validates it, or rotates it. As written it's dead code.
+- If refresh tokens require server-side storage, the "removes Redis dependency" framing may not hold. Where do they live, what's their TTL, how are they revoked?
+
+## High
+
+**4. The keyfunc never checks the signing algorithm.** `ValidateToken` returns the secret for any `t *jwt.Token`. Assert `t.Method.Alg() == jwt.SigningMethodHS256.Alg()` and error otherwise — it's the documented pattern for this library and cheap defense against algorithm confusion.
+
+**5. The middleware accepts any Authorization header content as a token.** `strings.TrimPrefix(authHeader, "Bearer ")` is a no-op when the prefix is absent, so the raw header value flows into `ValidateToken`. Parse the scheme explicitly: split on whitespace, require a case-insensitive `Bearer` per RFC 6750, reject anything else.
+
+**6. String context keys.** `context.WithValue(r.Context(), "userID", ...)` uses builtin string keys — collision-prone across packages and flagged by `go vet`. Use an unexported custom key type. Downstream readers must also type-assert these values; a mismatched assertion panics.
+
+**7. Deploy-time breakage for every current client.**
+- All existing cookie sessions stop working the moment this ships; every logged-in user gets a hard 401. What's the migration plan — forced re-login, a transition window accepting both, or is the cliff acceptable?
+- Where will clients store the token? If the answer is localStorage, this trades CSRF exposure for XSS token-theft exposure that httpOnly cookies previously mitigated. That trade should be an explicit decision, not a side effect.
+
+## Medium
+
+**8. No `Issuer` or `Audience` on issued claims.** If a second service ever validates these tokens, nothing prevents cross-service token reuse. Set both at issuance and verify them during parsing.
+
+**9. No clock-skew leeway.** The default validator has zero leeway; modest drift between instances will intermittently reject valid tokens near expiry. Use `jwt.WithLeeway`.
+
+**10. 401 responses are undifferentiated and non-idiomatic.** Expired, malformed, and missing credentials all return the same body, so clients can't tell when to attempt a refresh. Use `http.StatusUnauthorized` instead of the literal, and include `WWW-Authenticate: Bearer` per RFC 6750.
+
+**11. `Role` is an unchecked free-form string.** Nothing constrains the value at issuance, and no authorization enforcement appears anywhere in the diff. Where are role checks performed?
+
+## Nits
+
+- `base64.URLEncoding` emits `=` padding — fine in headers, breaks naive URL/path usage. `RawURLEncoding` if these tokens ever appear in a URL.
+- `ValidateToken`'s fallback `return nil, jwt.ErrSignatureInvalid` is effectively unreachable and misleading — parsing already verified the signature. Return a distinct error or drop the branch.
+
+## Questions
+
+- The middleware hunk uses `strings`, `context`, and the `auth` package with no import changes shown — does the file compile as staged?
+- What happens to existing Redis sessions and other `store` consumers at cutover — full removal, or does session code linger as dead weight? Does anything else (CSRF middleware, "remember me", admin tooling) depend on the session cookie?
+- Where is `IssueToken` called from, and how does the token reach the client (JSON body, cookie)? That handler isn't in the diff.
+- Is HS256 the right family? If any other service needs to validate tokens, a symmetric key means every validator can also mint them — consider RS256/EdDSA if tokens cross service boundaries.
+- Once the secret is externalized, what's the rotation plan?
+- This is a 400-line auth change and the excerpt shows no tests. What's the coverage plan — issue/validate round-trip, expiry, tampered signature, middleware 401 paths?

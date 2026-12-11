@@ -1,0 +1,314 @@
+# Application Architecture
+
+**AA1 — Monolith vs Microservices**
+A monolith is a single deployable unit where all functionality runs in one process, typically sharing one database. Microservices split the application into independently deployable services, each owning its own data, communicating over the network.
+
+Three problems microservices introduce that monoliths don't:
+1. **Distributed data consistency** — no single ACID transaction across services; you need sagas/eventual consistency.
+2. **Network as a failure mode** — partial failures, latency, retries, and cascading failures become everyday concerns.
+3. **Operational complexity** — service discovery, distributed tracing, deployment orchestration, versioning contracts, and many more moving parts to monitor and secure.
+
+**AA2 — Synchronous vs Asynchronous Communication**
+- **Synchronous**: the caller blocks (or actively waits) for a response before proceeding. The callee must be up and reachable at call time. Example: **REST over HTTP** or **gRPC**.
+- **Asynchronous**: the sender fires a message and continues; processing happens later, decoupled in time. Example: **Kafka** (event streaming) or **RabbitMQ** (message queue). (Async HTTP with webhooks/callbacks is another form.)
+
+Sync is simpler to reason about and suits request/response; async improves resilience and decoupling but complicates debugging and consistency.
+
+**AA3 — API Gateway vs Reverse Proxy**
+A **reverse proxy** (nginx, HAProxy) forwards HTTP traffic to backends and handles TLS termination, load balancing, compression, caching, and static content. An **API Gateway** is API-aware: it adds authentication/authorization (JWT/OAuth2 validation), per-client rate limiting and quotas, API keys, request/response transformation, aggregation, versioning, and metering.
+
+Can it replace a reverse proxy entirely? **Functionally mostly yes** — most gateways (Envoy, Kong, Apigee) are built on reverse-proxy technology — but in practice you often keep both: a CDN/plain reverse proxy for web traffic and static assets, with the gateway handling only API routes. A gateway adds latency, cost, and operational overhead that's unjustified for non-API traffic.
+
+**AA4 — Saga Pattern**
+A saga implements a distributed transaction as a **sequence of local transactions**; if a step fails, previously completed steps are undone via **compensating transactions** (semantic rollback, not ACID rollback).
+
+- **Choreography**: services react to each other's events (e.g., Order Service publishes `OrderCreated` → Payment listens → publishes `PaymentCompleted` → Shipping listens). No central coordinator. Best for **simple flows with few steps**; risks spaghetti dependencies and an invisible overall flow as complexity grows.
+- **Orchestration**: a central orchestrator (e.g., Camunda, Temporal, or a dedicated saga service) explicitly commands each step and handles compensation. Best for **complex, long-running flows**; easier to reason about and monitor, but the orchestrator is a critical component and can become a "god service."
+
+**AA5 — CQRS + Event Sourcing**
+**CQRS** separates the write model (commands, optimized for business logic and invariants) from the read model (queries, optimized denormalized views). Each can scale and evolve independently.
+
+**Event Sourcing** stores state as an immutable, append-only log of domain events; current state is derived by replaying events.
+
+They pair naturally because the event stream is the authoritative write side, and read models are **projections** rebuilt from events — changing a read model means replaying, not migrating production data.
+
+What it solves that CRUD doesn't: a complete **audit trail/temporal history** ("what was the balance at time X?"), independent read/write scaling, support for complex domains with many invariants, and the ability to build new query views retroactively. Cost: eventual consistency in reads, event schema versioning, and significant complexity — don't use it by default.
+
+**AA6 — Circuit Breaker**
+Prevents cascading failures by failing fast when a downstream dependency is unhealthy. Three states:
+1. **Closed** — normal operation; failures are counted.
+2. **Open** — failure threshold exceeded; calls fail immediately without touching the downstream, giving it time to recover.
+3. **Half-Open** — after a cooldown, a limited number of trial requests are allowed; success closes the circuit, failure reopens it.
+
+**Difference from retry**: retries repeat failed calls (with backoff) and can amplify load during an outage (retry storm); a breaker stops calls entirely. **Together**: use retries with exponential backoff + jitter *inside* the closed state for transient errors, and let the breaker open when retries/failures exceed a threshold — the breaker prevents the retry storm, retries handle blips without tripping the breaker.
+
+**AA7 — Multi-Tenant Isolation Models**
+
+| Model | Cost | Security/Isolation | Operational Complexity | Noisy Neighbor |
+|---|---|---|---|---|
+| Shared DB, shared schema (tenant_id) | Lowest, best density | Weakest — one missing WHERE clause leaks data; mitigate with Postgres RLS / ORM-enforced scoping | Low, but per-tenant backup/restore and compliance are hard | High — all tenants share compute/IO |
+| Shared DB, schema per tenant | Medium | Medium — namespace separation, easier per-tenant restore | Migrations must run across N schemas; connection pooling via `search_path`; catalog bloat at thousands of tenants | Still shared resources |
+| Separate DB per tenant | Highest | Strongest — true isolation, per-tenant tuning, maintenance windows, compliance (dedicated infra possible) | Requires provisioning automation, fleet-wide migrations, connection-pool management; cross-tenant analytics hard | Lowest |
+
+Practical answer: hybrid — pool small tenants in shared schema, isolate large/regulated tenants on dedicated databases.
+
+**AA8 — Consistency for an Inventory System**
+**Strong consistency**: every read sees the latest committed write (linearizability). **Eventual consistency**: replicas converge over time; reads may be stale.
+
+To never oversell, the **decrement must be atomic and strongly consistent**. Architecture:
+- **Data store**: a relational DB (Postgres/MySQL) using an atomic conditional write — `UPDATE stock SET qty = qty - :n WHERE sku = :sku AND qty >= :n` — or `SELECT ... FOR UPDATE` in a serializable transaction. Redis with a Lua atomic decrement works for hot paths with persistence.
+- **Scale patterns**: partition/shard by SKU so hot SKUs don't serialize everything; use a **reservation pattern** (hold stock with a TTL during checkout, confirm on payment); queue orders per hot SKU to serialize contention; idempotency keys for retries.
+- **CAP trade-off**: during a partition, inventory chooses **CP** — better to reject an order than oversell. Never trust a cached stock count for the final decrement; caches can gate-check, the authoritative store decides.
+
+**AA9 — Sidecar Proxies and Service Mesh**
+A **sidecar proxy** is a proxy deployed alongside each service instance (same pod/VM) that intercepts all inbound/outbound traffic.
+
+**Istio/Envoy**: Envoy sidecars intercept traffic via iptables rules. The **data plane** is the fleet of Envoy proxies enforcing traffic policy, mTLS, retries, timeouts, and emitting telemetry. The **control plane** (istiod) distributes configuration and certificates to sidecars via xDS and acts as a CA for workload identities.
+
+**mTLS between sidecars vs application-level TLS**: sidecars give every workload a strong identity (SPIFFE-style certs) and encrypt/authenticate all traffic **transparently** — covering legacy apps, polyglot services, and apps whose TLS setup skips verification or shares long-lived credentials. Key rotation, cipher policy, and identity-based authorization policies are centralized and uniform, rather than per-application and inconsistent.
+
+**AA10 — Strangler Fig Migration (.NET Framework → .NET 8)**
+The Strangler Fig pattern incrementally replaces a legacy system by routing traffic through a facade that progressively redirects functionality to new services until the legacy core can be retired.
+
+Concrete strategy:
+1. Put a **reverse proxy** (YARP, nginx, or IIS ARR) in front of the monolith — all traffic flows through it.
+2. Pick a **bounded context with low coupling** first (e.g., reporting or notifications).
+3. Build the replacement as a **.NET 8 service** with its own data store; where it needs legacy data, use an **anti-corruption layer** or CDC/sync rather than direct shared-table writes.
+4. Configure **route-based redirection** at the proxy (e.g., `/reports/*` → new service), config-driven so rollback is instant.
+5. Run **parallel verification** (shadow traffic or side-by-side comparison) before cutting over.
+6. Repeat per context; once a domain is fully migrated, decommission its legacy tables.
+7. Bridge authentication (e.g., issue JWTs from the legacy auth or migrate to a shared IdP) so sessions survive across old and new.
+
+**AA11 — 12-Factor App**
+A methodology for building cloud-native, portable applications. Key factors:
+1. **Codebase** — one codebase, many deploys; enables CI/CD per app.
+2. **Config** — configuration lives in the environment, not code; enables the same artifact across dev/staging/prod.
+3. **Backing services** — databases/queues are attached resources addressed by URL; swap without code changes.
+4. **Build/Release/Run** — strict separation; releases are immutable and rollback-able.
+5. **Processes** — stateless and share-nothing; state goes to backing services. This is what makes horizontal scaling and container orchestration possible.
+6. **Port binding** — the app is self-contained and listens on its own port; container-friendly.
+7. **Concurrency** — scale by adding process instances, not by growing one process.
+8. **Disposability** — fast startup and graceful shutdown; enables elastic scaling and robust deployments.
+9. **Dev/prod parity** — keep environments similar; fewer surprises.
+10. **Logs** — treat logs as event streams written to stdout; the platform handles routing/aggregation.
+
+These factors map directly onto containers + Kubernetes + CI/CD.
+
+**AA12 — Event-Driven (Kafka) vs Request-Driven (REST/gRPC)**
+
+| Dimension | Kafka (EDA) | REST/gRPC (RDA) |
+|---|---|---|
+| Coupling | Temporal decoupling; producers don't know consumers; add consumers freely | Tight temporal coupling; caller must reach callee |
+| Scalability | Very high throughput; consumers scale independently; broker absorbs bursts | Both sides must scale in lockstep; backpressure needed |
+| Debugging | Harder — async flows, eventual consistency, needs correlation IDs and event lineage | Easier — synchronous stack traces, straightforward tracing |
+| Ordering | Per-partition only; global ordering costs throughput | Natural per-connection/request ordering |
+| Failure handling | Broker persists events; consumers retry, replay from offset, DLQ; producer unaffected by consumer downtime | Caller handles failure immediately (retries, circuit breakers); no replay of past requests |
+
+**Choose Kafka** for event broadcasting, many independent consumers, high-volume pipelines, audit/event sourcing, and integration buses. **Choose REST/gRPC** for request/response semantics, queries, low-latency synchronous workflows, and simple CRUD. Most real systems use both: gRPC for synchronous calls, Kafka for events/integration.
+
+**AA13 — Load Balancers, L4 vs L7**
+A load balancer distributes traffic across multiple backends and performs health checks so failed instances are removed.
+
+- **Layer 4**: routes based on IP/port/connection (TCP/UDP), no payload inspection. Faster, cheaper; can't make content decisions.
+- **Layer 7**: application-aware — inspects HTTP URLs, headers, cookies; enables content-based routing, TLS termination, header rewriting, session affinity via cookies.
+
+**L7 required example**: path-based routing — sending `/api/*` to an API cluster and `/static/*` to a CDN-origin/web tier on the same listener.
+
+**AA14 — Message Queue vs Log-Based Broker**
+- **Message queue (RabbitMQ)**: push-based; messages are **deleted after acknowledgment**; rich per-message routing (exchanges/bindings); work-queue semantics with competing consumers; no replay.
+- **Log-based broker (Kafka)**: append-only, partitioned log; consumers **pull and track their own offsets**; messages retained for days/forever; **replayable**; multiple independent consumer groups read the same data; very high throughput.
+
+**Pick a queue** for task distribution, complex routing, per-message acks, and short-lived work items. **Pick a log** for event streaming, event sourcing, fan-out to many consumers, replay/reprocessing, and high-volume data pipelines.
+
+**AA15 — Containers vs VMs**
+A **container** is OS-level virtualization: processes isolated via namespaces and cgroups, sharing the host kernel; the image bundles the app plus its user-space dependencies. A **VM** virtualizes hardware; each VM runs a full guest OS on a hypervisor.
+
+Containers are popular for microservices because they're lightweight (MBs vs GBs), start in milliseconds, achieve much higher density per host, provide immutable, versioned images ("works on my machine" solved), and have a rich orchestration ecosystem (Kubernetes) for scaling, self-healing, and rolling deploys.
+
+**AA16 — Stateless vs Stateful**
+- **Stateless**: no client-specific state persisted between requests; any replica can serve any request. Example: a REST API using JWT tokens with session/cart data in Redis or a database.
+- **Stateful**: holds state in memory or local disk that must persist with the instance. Example: a database, a Kafka broker, or an in-memory game server.
+
+Stateless services scale horizontally trivially: add replicas behind a load balancer, no session affinity or state migration needed, rolling deploys and crash-recovery are trivial. Stateful services need replication, sharding, quorum, and careful failover.
+
+**AA17 — ORMs**
+An ORM maps objects/classes to relational tables, generates SQL, and manages persistence lifecycle (sessions, identity maps, change tracking). Examples: **Hibernate** (Java), **Entity Framework** (.NET) — also SQLAlchemy (Python), ActiveRecord (Ruby).
+
+**Trade-offs**: ORMs give productivity, type-safe queries, database portability, injection protection, and less boilerplate. Costs: leaky abstraction, hidden SQL (N+1 query problems), poor fit for complex analytical queries/set operations, harder performance tuning, and impedance mismatch. Raw SQL gives full control and predictable performance but requires manual mapping, more boilerplate, and discipline against injection. Pragmatic pattern: ORM for OLTP CRUD, raw/optimized SQL for complex or hot-path queries.
+
+**AA18 — Bulkhead Pattern**
+Named after ship compartments: **isolate resources so a failure in one partition doesn't sink everything**. In microservices, shared resources (thread pools, connection pools, instances) are common failure amplifiers.
+
+Concrete example: Service A calls critical Service B and non-critical analytics Service C. If both share one HTTP connection pool and C slows down, C's hung calls exhaust the pool and B calls start failing too. Fix: **separate connection pools and thread pools per downstream** (e.g., Resilience4j bulkheads, semaphore or thread-pool based) with independent limits and timeouts. At deployment level: separate instance groups/node pools for critical vs batch workloads, or cell-based architecture so a bad deployment only affects one cell.
+
+**AA19 — OT vs CRDTs for Collaborative Editing**
+- **Operational Transformation**: each concurrent operation is transformed against others so all replicas converge. Requires a central server to sequence operations in practice (Google Docs model); correctness beyond simple text is notoriously hard (TP2). Latency: edits typically wait for server sequencing for stability. Offline: possible but complex — the server must transform missed ops against everything that happened.
+- **CRDTs**: data structures whose merge function is commutative, associative, and idempotent — replicas converge **without central coordination**. Local edits apply instantly (great latency); merging after offline periods is a native operation. Historically memory-heavy, but modern implementations (Yjs, Automerge) are practical.
+
+**Choice for offline editing: CRDT.** Offline support requires merging divergent replicas without a live sequencer — exactly what CRDT merge semantics provide. OT can be made to work offline, but the transformation logic becomes significantly more complex and error-prone.
+
+**AA20 — Distributed Tracing in Polyglot Microservices**
+- **Context propagation**: the trace context must survive every hop and every language. Standards: **W3C Trace Context** (`traceparent`/`tracestate` headers) — the modern standard — and **B3** (Zipkin's `X-B3-*` headers), still common in legacy estates. Polyglot ecosystems need consistent instrumentation (OpenTelemetry SDKs) and, ideally, a single propagation format; mixed formats require propagation bridges.
+- **Sampling**: **head-based** decides at the trace root (cheap, predictable cost, but may discard the interesting 0.1% — the slow/failed traces). **Tail-based** decides at a collector after completion, so you can keep all error/slow traces, but requires buffering whole traces and more infrastructure. Common approach: head-based probabilistic + tail-based rules for errors/latency outliers.
+- **Storage/querying**: **Jaeger** (Cassandra/Elasticsearch backends, rich query) vs **Tempo** (object storage, extremely cheap, but trace-by-ID only — you find trace IDs via metrics/exemplars/logs first). Trade-off is query richness vs cost.
+- **Async messaging**: a Kafka hop breaks the synchronous span tree. **Ensuring continuity through Kafka**: inject `traceparent` into **Kafka record headers** at produce time; consumers extract it and create a span linked via `FOLLOWS_FROM` (or a link) to the producer's span. OpenTelemetry instrumented producers/consumers handle this automatically. For batch consumers, either emit per-message spans linked to each producer trace, or start a new trace with links to the batch's source traces — full per-message continuity costs cardinality, so decide deliberately.
+
+---
+
+# On-Premise Infrastructure Architecture
+
+**OP1 — Hypervisor Types**
+- **Type 1 (bare-metal)**: runs directly on hardware, no host OS. Examples: **VMware ESXi, Microsoft Hyper-V** (Server core/Server 2012+ form), **Xen**, **KVM/Proxmox VE**.
+- **Type 2 (hosted)**: runs as an application on a host OS. Examples: **Oracle VirtualBox, VMware Workstation/Fusion**, Parallels.
+
+Type 1 offers better performance, security, and scalability — it's what data centers use. Type 2 is for desktops, labs, and development.
+
+**OP2 — SAN vs NAS**
+- **SAN (Storage Area Network)**: presents **block** storage (LUNs) over a dedicated network — protocols: **FC, iSCSI, FCoE**. The server treats it as a local disk. Use for: databases, virtualization clusters (shared VM disks), anything needing block-level performance and clustered filesystems.
+- **NAS (Network Attached Storage)**: presents **file** storage over standard IP — protocols: **NFS, SMB**. Use for: shared file services, home directories, media, backups, simpler workloads.
+
+Rule of thumb: SAN when an application needs a raw block device; NAS when users or apps consume files.
+
+**OP3 — 3-Tier vs Leaf-Spine**
+**3-tier**: access layer (hosts connect) → distribution layer (aggregation, inter-VLAN routing) → core (high-speed transit between distribution switches). Traditional, works well for north-south traffic.
+
+**Leaf-spine**: every leaf switch connects to every spine switch; any host is at most two hops from any other. Advantages: **predictable bandwidth and latency** (fixed hop count), horizontal scaling (add spines for bisection bandwidth, leaves for ports), no spanning-tree bottlenecks (ECMP routing instead). It solves the 3-tier problem that **east-west traffic** (virtualization migration, storage, distributed apps) must traverse congested, variable-path uplinks — modern workloads are east-west dominant.
+
+**OP4 — HA Proxmox Cluster with Shared Storage**
+- **Node count/quorum**: minimum **3 nodes** for reliable quorum (a 2-node cluster needs a **QDevice** as third vote). Corosync provides cluster membership; run it on a dedicated low-latency network, ideally with a second ring.
+- **Fencing**: Proxmox uses a **watchdog** — a node that loses quorum self-fences (hard resets itself) so it can't keep writing to shared storage while partitioned. This is the split-brain protection.
+- **Shared storage options**:
+  - **Ceph (RBD)**: integrated, self-healing, no single point of failure, live migration without a dedicated SAN; requires fast network (10/25 GbE+) and ≥3 nodes.
+  - **iSCSI**: shared LUNs from a SAN; high performance but requires storage-side fencing/reservations and a separate SAN to maintain.
+  - **NFS**: simplest; good for smaller setups but the NFS server is a single point of failure unless made HA.
+- **Node failure sequence**: remaining nodes retain quorum → HA manager detects the failure → the dead node is fenced (watchdog guarantees it's truly dead) → HA-managed VMs are restarted on surviving nodes from shared storage. Non-HA VMs stay down until manual action.
+
+**OP5 — VLAN Trunking and 802.1Q**
+**Trunking** carries traffic for multiple VLANs over one physical link. **802.1Q** inserts a 4-byte tag into the Ethernet frame containing a 12-bit VLAN ID (1–4094); the switch port must be configured as a trunk permitting those VLANs. The **native VLAN** travels untagged (best practice: set it to an unused VLAN).
+
+Linux with one NIC on 3 VLANs:
+```
+modprobe 8021q
+ip link add link eth0 name eth0.10 type vlan id 10
+ip link add link eth0 name eth0.20 type vlan id 20
+ip link add link eth0 name eth0.30 type vlan id 30
+ip addr add 10.0.10.5/24 dev eth0.10   # repeat per VLAN
+```
+Persist via Netplan, systemd-networkd, NetworkManager (`nmcli con add type vlan ...`), or `/etc/network/interfaces` with `vlan-raw-device eth0`.
+
+**OP6 — RAID Levels for a 6-Drive Database Server**
+- **RAID 1**: mirror, 2 drives, 50% capacity, survives 1 failure, good read performance.
+- **RAID 5**: striping + single parity, N−1 capacity, survives 1 failure; write penalty; risky rebuilds (URE during parity recalculation on large drives).
+- **RAID 6**: double parity, N−2 capacity, survives 2 failures; heavier write penalty.
+- **RAID 10**: mirrored pairs striped, 50% capacity, survives 1 drive per mirror (often more); best random I/O and fastest rebuilds (copy one disk).
+- **RAID Z2**: ZFS double parity (RAID 6 equivalent) plus checksumming and self-healing against bit rot/corruption.
+
+**Choice for 6 drives**: **RAID 10** (3 mirrored pairs) — databases are random-I/O heavy, RAID 10 has no parity write penalty and trivial rebuilds. Choose **RAID Z2** instead if capacity matters more than write performance and you're on ZFS and want checksum-driven integrity.
+
+**OP7 — Enterprise DNS Architecture (500 users)**
+- **External/authoritative**: public zone hosted at a DNS provider (or DMZ secondaries), **DNSSEC-signed** (KSK/ZSK, DS record at the registrar). Public zone contains only public-facing records for DMZ services.
+- **Internal**: **AD-integrated DNS** on domain controllers hosting the internal zone (split-horizon: same or different zone name internally, with internal-only records like `portal.corp.example` pointing to private IPs).
+- **Recursive resolvers**: clients point to DCs or dedicated resolvers (Unbound/BIND); these resolve internal zones authoritatively and **forward external queries** upstream (or recurse directly) with filtering/logging.
+- **Conditional forwarders**: on the internal resolvers — forward the public zone to public resolvers (or answer from split-horizon copies), forward partner domains to partner DNS servers, everything else upstream.
+- **DMZ**: DMZ hosts use a **separate DMZ resolver** with recursion disabled/limited; internal DNS is never exposed to the DMZ. DMZ resolvers forward only what's needed.
+- **Laptop moving office ↔ VPN**: on-office, DHCP hands out internal resolvers → internal IPs returned. On VPN, the VPN client pushes internal DNS servers and **NRPT rules** (Windows) so internal FQDNs resolve to private IPs while everything else goes public — this is split-horizon in action. Watch for: stale cached TTLs after switching, DNS leaks when the VPN resolver isn't set, and keeping the internal zone's records distinct from the signed public zone (don't sign the internal zone with the public zone's keys).
+
+**OP8 — PKI Chain of Trust**
+**Root CA** (self-signed, key in an HSM, machine kept **offline** in a secure location, used only to sign subordinates) → signs one or more **subordinate/issuing CAs** (online, e.g., AD CS) → issuing CAs sign **end-entity certificates** (servers, users, devices). Validation: a chain is built from the end-entity cert up to a trusted root, checking signatures, validity periods, key usage/name constraints, and revocation at each level.
+
+- **CRL**: signed, periodically published list of revoked serials; simple but can be large and stale between publications.
+- **OCSP**: real-time per-certificate status query; fresher, but adds availability/privacy concerns; **OCSP stapling** lets the server present a fresh signed response.
+- **Certificate templates** (AD CS): define key usage, subject handling, validity, and enrollment permissions per certificate type (e.g., "Web Server," "User").
+- **Auto-enrollment**: Group Policy + autoenrollment lets domain-joined machines and users enroll and renew certificates automatically — essential at scale.
+
+**Compromise consequences**: a compromised **subordinate CA** is contained — revoke its certificate, reissue everything it signed; the root and other subordinates survive. A compromised **root CA** destroys the entire trust anchor — every certificate ever issued is suspect and trust must be redistributed to every client. This is why the root stays offline and only signs subordinates.
+
+**OP9 — WAN Options for Hub-and-Spoke**
+- **MPLS**: carrier-managed private network; excellent reliability/latency with SLAs; expensive per site; slow provisioning; strong security posture.
+- **IPsec VPN over internet**: cheapest; uses existing broadband; no SLA, variable latency/jitter; moderate tunnel-management burden; good security (modern crypto) but performance depends on the underlying internet.
+- **SD-WAN**: overlay across multiple transports (broadband + MPLS/LTE); **application-aware path selection** (steers VoIP to the best path), central management, built-in encryption, segmentation; moderate cost; strong overall posture.
+- **WireGuard mesh**: very cheap, modern fast crypto, simple config; but DIY at scale (key management, no central orchestration), no SLA, no application-aware routing.
+
+**Recommendation for 50 users/site with latency-sensitive VoIP**: **SD-WAN**, ideally with one MPLS/dedicated circuit plus broadband as secondary — dynamic path selection and QoS protect voice quality, central management suits a small team, and cost is far below full MPLS. Budget-only fallback: SD-WAN over dual broadband links.
+
+**OP10 — Out-of-Band Management (iDRAC/iLO/IPMI)**
+These are **BMCs** (Baseboard Management Controllers): an independent processor on the server motherboard with its own NIC, running independently of the host OS and CPU. They provide remote console (iKVM/HTML5), power on/off/cycle, sensor and log monitoring, virtual media, and firmware updates.
+
+**Why critical**: you can recover a server whose OS is dead — boot to recovery, reinstall from ISO, inspect POST errors, power cycle — without physical access (no truck roll).
+
+**If exposed to the internet**: catastrophic. BMCs have a history of severe vulnerabilities (cipher-zero auth bypass, RCEs), weak/default credentials, and the IPMI 2.0 RAKP hash-leak issue. An attacker can power off servers, mount an ISO to install a backdoor, or pivot into the internal network. Mitigation: dedicated management VLAN, firewall/ACLs, access only via VPN/bastion, prompt firmware updates, unique strong credentials, disable unused features (IPMI-over-LAN where possible).
+
+**OP11 — LVM vs LVM-Thin vs ZFS**
+- **LVM**: classic volume manager on block devices; flexible resizing, mirroring, PV movement. Snapshots are **copy-on-write and coarse** — performance degrades as the snapshot fills; thin provisioning requires thin pools.
+- **LVM-Thin**: thin-provisioned pools; snapshots are instant and cheap; supports overprovisioning. Watch pool metadata/data usage — running out of thin pool space is painful; snapshot-heavy workloads degrade performance.
+- **ZFS**: integrated filesystem + volume manager; everything is copy-on-write; **snapshots are instant, space-efficient, and consistent** (crash-consistent without agents); checksums with self-healing against bit rot; compression; RAID-Z; replication via `zfs send/recv`.
+
+**Use**: LVM for simple volume management under ext4/XFS; LVM-Thin for VM images on non-ZFS hypervisors; ZFS when data integrity, snapshotting, and replication matter (very common under Proxmox).
+
+**OP12 — Surviving Site Failure with 3-Node Proxmox + Ceph**
+- **Stretch cluster**: split nodes across two sites plus a **tiebreaker**. **CRUSH rules** must place replicas across sites (e.g., 2 copies site A + 1 copy site B, or better: 2+2+2 with six nodes) so a site loss still leaves a complete copy set.
+- **Monitor placement**: monitors need **majority quorum**. With 3 monitors, put the third at a third site/tiebreaker location; with 5 monitors, distribute 2/2/1. Never an even count across two sites.
+- **Network latency**: Ceph wants **<10 ms** RTT between sites (lower for monitors and Proxmox corosync); stretch clusters need serious inter-site links — this is often the deal-breaker.
+- **Split-brain**: if inter-site connectivity fails, each side believes it's alive. Quorum is the protection: the minority side loses monitor/OSD quorum and stops serving writes. **Why 2-site Ceph without a tiebreaker is a bad idea**: with an even monitor split, a site failure leaves no majority (total outage) or, misconfigured, both sides could continue with divergent state — data divergence you may never safely reconcile. A third-site monitor/arbiter breaks the tie.
+- **Alternative**: accept async DR — RBD mirroring, Proxmox storage replication, or PBS-based replication to a second site with RPO > 0, and documented failover runbooks. For most organizations, async DR to a second site beats a fragile stretch cluster.
+
+**OP13 — DHCP and DORA**
+DHCP automatically assigns IP configuration (IP, mask, gateway, DNS, lease time). **DORA**:
+1. **Discover** — client broadcasts a DHCPDISCOVER.
+2. **Offer** — server(s) respond with a DHCPOFFER (candidate IP + options).
+3. **Request** — client broadcasts DHCPREQUEST for the chosen offer.
+4. **Acknowledge** — server confirms with DHCPACK; lease begins.
+
+**Lease expiry with no server**: the client tries renewal at T1 (50% of lease, unicast) and rebinding at T2 (87.5%, broadcast). If the lease expires with no server reachable, a Windows client falls back to **APIPA** (169.254.0.0/16 self-assigned address) and keeps broadcasting for DHCP in the background — it can only communicate on the local subnet until a server answers.
+
+**OP14 — Managed vs Unmanaged Switches**
+An **unmanaged** switch forwards frames with zero configuration. A **managed** switch is configurable and monitorable. Enterprise-critical managed features: **VLANs** (segmentation), **STP/RSTP/MSTP** (loop prevention and redundancy), **LACP** (link aggregation), **SNMP/streaming telemetry** (monitoring), **QoS** (prioritize VoIP), **802.1X** (NAC), port security and ACLs, DHCP snooping, IGMP snooping, port mirroring (troubleshooting/IDS). Without these you cannot segment, secure, or troubleshoot an enterprise network.
+
+**OP15 — NTP and Time Synchronization**
+NTP synchronizes clocks across a network using a hierarchy of **strata** (stratum 0 = reference clocks, each hop down adds a stratum).
+
+Why it's critical on-prem: **Kerberos/AD authentication** (time skew breaks tickets), TLS certificate validation, database replication ordering, scheduled jobs, log correlation for forensics, and cluster protocols — **Corosync and Ceph require tight clock alignment** (Ceph warns above ~50 ms skew).
+
+When clocks drift: authentication failures, "certificate not yet valid" errors, out-of-order/duplicated log events, monitoring gaps, cluster membership flaps, and in the worst cases replication conflicts or data corruption. Every environment needs multiple reliable time sources (internal NTP servers fed by GPS or trusted upstreams) — never let every server query the internet directly.
+
+**OP16 — Physical Server vs VM vs Container**
+- **Physical server**: one OS on dedicated hardware; maximum performance and hardware access.
+- **VM**: hypervisor partitions hardware; each VM runs a full guest OS; strong isolation, heavier footprint.
+- **Container**: shares the host kernel; namespaces/cgroups provide isolation; lightest and fastest to start.
+
+**Run on bare metal when**: you need extreme I/O/latency performance (large databases, HPC), direct hardware access that virtualization handles poorly (some GPU/FPGA/low-latency NIC use cases), specialized appliances (storage, network functions), or licensing/security constraints prohibit virtualization.
+
+**OP17 — UPS, Generator, ATS**
+- **UPS**: battery-based; bridges power for seconds to minutes, conditions power (spikes, sags), and covers the gap while the generator starts.
+- **Generator**: fuel-driven; sustains power for hours/days but takes 10–60 seconds to start and stabilize.
+
+**You need both**: the UPS handles the startup gap and transient disturbances; the generator handles long outages that batteries can't. The **ATS** senses utility loss, signals/starts the generator, transfers the load to it, and transfers back to utility power once it's stable — automatically.
+
+**OP18 — HA PostgreSQL with Pacemaker/Corosync**
+- **Active-passive**: one node serves traffic, the other is standby; failover on failure. Simple, predictable, but standby capacity idles.
+- **Active-active**: all nodes serve traffic simultaneously; better utilization, but requires shared/multi-master state — for PostgreSQL this means something like Patroni-based replication with a load balancer, not plain active-active writes.
+
+**Implementation (active-passive)**:
+1. **Corosync** for cluster membership (two rings/redundant networks).
+2. **Pacemaker** as the resource manager, with a PostgreSQL resource agent (streaming replication from primary to standby).
+3. **STONITH/fencing**: a fence agent (IPMI/Redfish) that hard-powers-off a failed node — mandatory, because without fencing a partitioned "primary" could still accept writes and cause split-brain/dual-primary corruption.
+4. **Virtual IP** resource: clients connect to the VIP; on failover the VIP moves to the new primary.
+5. **Failover behavior**: node failure detected → node fenced → PostgreSQL starts on the standby (it promotes/catches up) → VIP migrates → clients reconnect after a brief outage. With only two nodes, add a **QDevice** for quorum and set fencing priorities.
+
+**OP19 — Backup and Recovery Strategy (50 servers)**
+- **3-2-1 rule**: 3 copies of data, on 2 different media, 1 copy offsite.
+- **RPO** = maximum tolerable data loss → dictates backup frequency (and replication). **RTO** = maximum tolerable downtime → dictates restore speed and DR infrastructure. Define these per system tier first; they drive everything else.
+- **Backup types**: **full** (everything), **incremental** (changes since the last backup of any type — fast, but restore depends on a chain), **differential** (changes since the last full — bigger backups, faster restores). Modern approach: periodic full + synthetic fulls from incrementals forever (forever-incremental).
+- **Deduplication**: block-level dedupe (e.g., Proxmox Backup Server, Veeam) dramatically reduces storage for similar VMs and daily churn.
+- **Media**: disk (fast restores, costly), **tape** (cheap, dense, naturally offline/air-gapped, slow), **cloud offsite** (object storage; use immutability). A common mix: disk for recent/fast restores, cloud or tape for offsite/long retention.
+- **Immutable backups for ransomware**: S3 Object Lock (compliance mode), PBS read-only/immutable repositories, ZFS snapshots, and — critically — **separate credentials/domains** for the backup infrastructure so ransomware that owns production can't delete backups.
+- **Testing restores**: scheduled restore drills — boot restored VMs, application-level validation (open the database, verify data), measure actual RTO, document gaps. An untested backup is a hope, not a plan.
+- **Backup vs DR**: backup is copies of data; **disaster recovery is the full capability to resume operations** — infrastructure, failover targets, runbooks, alternate site, people. Backup is one component of DR; you can have perfect backups and still have a terrible RTO with no DR plan.
+
+**OP20 — 802.1X Port-Based NAC**
+- **Roles**: **supplicant** (the client requesting access), **authenticator** (the switch/WLC — relays EAP messages and enforces the port state), **authentication server** (RADIUS — e.g., NPS, FreeRADIUS, Cisco ISE — validates credentials and returns policy).
+- **EAP methods**: **EAP-TLS** — mutual certificate authentication, strongest, requires PKI for clients; **PEAP** — only the server needs a certificate; the inner authentication (e.g., MSCHAPv2) runs inside a TLS tunnel; easier to deploy with domain credentials.
+- **RADIUS flow**: switch sends Access-Request → RADIUS challenges (EAP exchange) → Access-Accept/Reject with attributes.
+- **Dynamic VLAN assignment**: the RADIUS Access-Accept carries attributes (Tunnel-Type, Tunnel-Medium-Type, **Tunnel-Private-Group-ID**); the switch assigns the port to that VLAN — so different users/devices land on different VLANs from one port policy.
+- **Failed authentication**: the port stays unauthorized — only EAPOL traffic passes; the device is denied, or optionally dropped into a **guest/quarantine VLAN** with restricted access.
+- **MAB (MAC Authentication Bypass)**: for devices without 802.1X supplicants (printers, cameras, IoT). The switch sees the device's MAC, waits for the 802.1X timeout, then sends the MAC as username/password to RADIUS; if it matches an allowed list, the device is admitted (typically to a restricted VLAN). Security is weak — MACs are spoofable — so MAB should be combined with device profiling/DHCP fingerprinting and least-privilege VLANs, never treated as real authentication.

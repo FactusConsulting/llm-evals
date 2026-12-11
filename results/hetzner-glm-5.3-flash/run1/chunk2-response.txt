@@ -1,0 +1,236 @@
+# Kubernetes
+
+**K1 — Deployment vs StatefulSet**
+A Deployment manages stateless, interchangeable pods through ReplicaSets: random names, no ordering guarantees, any pod can be replaced at any time. A StatefulSet provides: (1) stable, ordered network identity (`app-0`, `app-1`, …) with per-pod DNS via a headless Service; (2) stable storage via `volumeClaimTemplates` — each pod gets its own PVC that survives rescheduling; (3) ordered deployment, scaling, and rolling updates (ordinal order). Use Deployments for web servers/APIs; StatefulSets for databases, message queues, and anything requiring identity + dedicated storage.
+
+**K2 — ClusterIP routing**
+A ClusterIP is a virtual IP from the service CIDR — no pod owns it. kube-proxy on every node watches Endpoints/EndpointSlices and programs iptables/IPVS (or eBPF) rules: packets destined to `ClusterIP:port` are DNAT'd in the kernel to one of the ready pod IPs (random selection in iptables, LB algorithms in IPVS). DNS names (`svc.ns.svc.cluster.local`) resolve to the ClusterIP. The IP is only routable inside the cluster.
+
+**K3 — PV / PVC / StorageClass**
+- **PersistentVolume (PV):** a cluster-scoped resource representing actual storage (NFS volume, EBS disk, etc.), either pre-provisioned by an admin or created dynamically.
+- **PersistentVolumeClaim (PVC):** a namespaced "request" for storage by a user/pod — size, accessModes (RWO/ROX/RWX). Pods mount PVCs, not PVs.
+- **StorageClass:** defines *how* storage is provisioned — provisioner, parameters (disk type, IOPS), reclaimPolicy (Retain/Delete), binding mode. A PVC referencing a StorageClass (or the cluster default) triggers **dynamic provisioning**: the class's provisioner creates a matching PV and binds it. Chain: Pod → PVC → (StorageClass) → PV → backing storage.
+
+**K4 — CrashLoopBackOff troubleshooting**
+1. `kubectl describe pod` — check Events, exit codes, restart counts, probe failures (e.g., `OOMKilled`, exit 137; exit 1 = app error; 126/127 = bad command).
+2. `kubectl logs <pod> --previous` — the crashing container's output before it died.
+3. Verify config: image tag exists, `command`/`args`, env vars, and that referenced ConfigMaps/Secrets exist and mount correctly (missing keys fail the container at start).
+4. Check liveness probe settings — an aggressive/misconfigured probe kills a healthy app, causing the loop.
+5. Check resource limits (OOMKilled) and node conditions (`kubectl get events`, node memory/disk pressure).
+6. Check app-level dependencies: DB unreachable, bad license/config, failed migration on startup. Debug with `kubectl debug` or an ephemeral container if it dies too fast to exec into.
+
+**K5 — CoreDNS**
+CoreDNS is the cluster DNS server: it answers queries for Services (`name.ns.svc.cluster.local` A/SRV records), pod IPs, and forwards external queries to upstream resolvers (forward plugin). It's what makes service discovery by name work. If CoreDNS pods are down: any new DNS lookup fails — both in-cluster service names *and* external names (because the pod's `/etc/resolv.conf` points only at the `kube-dns` Service IP). Existing connections and cached entries keep working until TTL expiry. Mitigations: multiple CoreDNS replicas, PodDisruptionBudget, NodeLocal DNSCache.
+
+**K6 — Scheduler decision process**
+Two main phases in the scheduler framework:
+1. **Filtering (predicates):** eliminate infeasible nodes. Checks include: sufficient allocatable CPU/memory for the pod's *requests*; nodeSelector/nodeAffinity match; taints/tolerations; hostPort conflicts; max pods per node; volume topology/zone constraints (PVC accessibility).
+2. **Scoring (priorities):** rank feasible nodes with weighted plugins, e.g. **LeastAllocated** (spread load onto emptier nodes), **BalancedResourceAllocation** (avoid skew between CPU/memory usage), **InterPodAffinity/AntiAffinity** and **PodTopologySpread** (co-locate or spread per topology domain), **ImageLocality** (prefer nodes already having the image), preferred node affinity, TaintToleration scoring.
+
+Highest score wins (ties broken randomly); the scheduler then reserves and binds the pod by writing a Binding to the API server. If no node passes filtering, the pod stays Pending (preemption of lower-priority pods may be attempted).
+
+**K7 — Memory requests/limits scenario**
+- **Scheduling:** the scheduler only looks at *requests*. 3.5 GB + 256 Mi ≈ 3.75 GB < 4 GB → **yes, it schedules** (limits are ignored for placement; this is how nodes become overcommitted — sum of limits can exceed capacity).
+- **Runtime at 600 Mi:** memory cannot be throttled like CPU. The 512 Mi limit is enforced as a cgroup memory limit; when the container exceeds it and the kernel can't reclaim pages, the cgroup OOM killer **kills the container** (`OOMKilled`, exit 137), and the kubelet restarts it per `restartPolicy` (repeatedly → CrashLoopBackOff). Additionally, since the node is overcommitted, if *node-level* memory pressure occurs, this pod is a prime OOM-kill candidate (usage far above its request).
+
+**K8 — Ingress request lifecycle (NGINX ingress controller)**
+1. Client's DNS resolves `app.example.com` to an **external load balancer** (a cloud L4 LB created by the `LoadBalancer` Service of `ingress-nginx`).
+2. The LB forwards TCP 80/443 to the **NodePort** on any cluster node.
+3. kube-proxy's iptables/IPVS rules DNAT that NodePort traffic to an **ingress-controller pod** (the endpoints of the ingress-nginx Service), possibly on a different node.
+4. NGINX terminates TLS and matches Host + path against the config it generated from the **Ingress** resources it watches.
+5. NGINX routes to the upstream backend. The controller watches the backend **Service's Endpoints/EndpointSlices** and load-balances **directly to ready pod IPs** (bypassing the ClusterIP — the Service/Endpoints objects are the source of truth; only ready pods appear in Endpoints).
+6. (For in-cluster traffic that *does* hit a ClusterIP: kube-proxy's KUBE-SERVICES chain DNATs the VIP to a pod IP via KUBE-SEP rules.) The pod processes the request; the response traverses the reverse path.
+
+**K9 — NetworkPolicy**
+A namespaced set of L3/L4 firewall rules selecting pods via `podSelector` (optionally `namespaceSelector`), defining allowed `ingress` and/or `egress`. **Default with no policy: everything is allowed.** Once a pod is selected by any policy for a given direction, that direction becomes **deny-by-default** for that pod — only traffic explicitly allowed by rules (across all policies selecting it, which are unioned) is permitted. Common pattern: a "default-deny" policy selecting all pods, then allowlists. Requires a CNI that enforces policies (Calico, Cilium); the vanilla policy API is a no-op otherwise.
+
+**K10 — RollingUpdate vs Recreate**
+- **RollingUpdate:** replaces pods incrementally (`maxSurge`, `maxUnavailable`), keeping service available; supports rollback via revision history. Default choice.
+- **Recreate:** deletes *all* old pods before creating any new ones → a deliberate downtime window.
+Choose **Recreate** when two versions cannot coexist: e.g., an app using an RWO volume that can't attach to two nodes at once, a single-writer/singleton process holding a lock, or incompatible schema/state between versions where brief downtime is acceptable.
+
+**K11 — Namespaces**
+A namespace is a virtual partition of the cluster: scopes resource names, RBAC, quotas, and NetworkPolicies. Default namespaces in a new cluster: `default`, `kube-system` (control plane components), `kube-public` (publicly readable, e.g., cluster info), `kube-node-lease` (node heartbeat lease objects).
+
+**K12 — `kubectl describe pod`**
+Shows deep detail beyond `get pod`: (1) **Events** — scheduling, image pull, mount, and probe failures with timestamps; (2) **container statuses** — last state, exit codes, restart reasons (e.g., OOMKilled), waiting/terminated details; (3) **Conditions** (Ready, Initialized, etc.) with probe results; plus volumes/mounts, env vars, node placement, QoS class, tolerations/affinity, service account, owner references, resource requests/limits. `get pod` shows only summary columns (name, ready, status, restarts, age — and IP/node only with `-o wide`).
+
+**K13 — ConfigMap**
+A ConfigMap stores non-sensitive key/value configuration decoupled from images. Consumption methods: (1) **as environment variables** — per-key via `valueFrom: configMapKeyRef`, or all keys via `envFrom`; (2) **as a volume** — mounted as files, one file per key (volume-mounted values update on ConfigMap change; env vars do not); (3) referenced in `command`/`args` via `$(VAR)` after env injection.
+
+**K14 — Service types**
+- **ClusterIP:** virtual IP reachable only inside the cluster (default).
+- **NodePort:** opens a static port (30000–32767) on *every* node's IP, forwarding to the Service — external access via `nodeIP:port`.
+- **LoadBalancer:** provisions an external cloud LB with a public IP that forwards to the NodePorts (or via native implementations). NodePort and LoadBalancer also implicitly allocate a ClusterIP.
+
+**K15 — DaemonSet**
+A DaemonSet runs exactly one pod per node (filtered by nodeSelector/affinity/tolerations). Use it instead of a Deployment for **node-level agents** that must exist on every (or specific) node: log collectors (Fluentd), node exporters, CNI plugins, kube-proxy, storage/CSI drivers, security agents. A Deployment schedules N replicas anywhere and can't guarantee per-node coverage or follow new nodes automatically.
+
+**K16 — Taints/tolerations vs node affinity**
+- **Taints** are set *on nodes* and **repel** pods (`NoSchedule`, `PreferNoSchedule`, `NoExecute`); a pod's **toleration** allows it to be scheduled onto (or stay on) a tainted node. Use case: taint GPU nodes `nvidia.com/gpu:NoSchedule` so only GPU workloads with a matching toleration land there; `NoExecute` taints evict running pods (used for draining/unreachable nodes).
+- **Node affinity** is set *on pods* and **attracts** them to matching nodes (required/preferred). Use case: pin a memory-heavy workload to a high-memory node pool, or prefer a zone close to its data.
+They're complementary: taints reserve nodes by exclusion; affinity targets nodes by inclusion.
+
+**K17 — Kubernetes Operator**
+An Operator = a **CRD** (custom resource encoding the desired state of an application, e.g., `PostgresCluster`) + a **custom controller** that watches it and continuously reconciles reality to match, encoding *application-specific operational knowledge* (provision, scale, backup, failover, version upgrade) in code. A standard controller (e.g., Deployment controller) implements generic, built-in reconciliation; an Operator adds domain logic for a specific app. It solves day-2 automation: turns runbooks into self-healing software, enabling "manage stateful apps like built-in resources" (`kubectl apply`, autoscaling, self-healing DB clusters).
+
+**K18 — etcd consistency and quorum loss**
+etcd uses the **Raft consensus algorithm**: all state changes go through a replicated log committed only when a **majority quorum** (⌈n/2⌉+1) acknowledges it, giving **linearizable (strong) consistency** — the API server's reads and writes are linearizable against etcd. Kubernetes stores *all* cluster state there.
+**If quorum is lost** (no majority), etcd cannot elect a leader: the API server fails writes *and* linearizable reads. The control plane freezes — no scheduling, scaling, or failover decisions — but **running containers keep running** (kubelets act autonomously on their last-known spec).
+**Recovery from 2-of-3 permanent loss:** the single survivor cannot reach quorum, so you cannot simply add members. Standard procedure: (1) take a snapshot from the surviving member's data (`etcdctl snapshot save` against its data dir) or use your latest backup; (2) `etcdctl snapshot restore` to bootstrap a **new** etcd cluster (1 or 3 members) with a new cluster ID; (3) repoint the API servers' `--etcd-servers`/certs and restart the control plane; (4) reconcile drift — objects created after the backup are gone (recreate them), while running pods not matching any controller may need cleanup. Prevention: odd member counts, regular off-cluster snapshots, dedicated etcd nodes with fast disks.
+
+**K19 — RBAC**
+RBAC grants permissions additively (there are no deny rules) via four objects:
+- **Role:** a set of rules (apiGroups/resources/verbs) scoped to one namespace.
+- **ClusterRole:** the same, cluster-scoped (or reusable namespace-agnostically).
+- **RoleBinding:** grants those permissions to subjects (users, groups, ServiceAccounts) *within one namespace*; it can reference a Role **or** a ClusterRole (scoping the ClusterRole to that namespace).
+- **ClusterRoleBinding:** grants cluster-wide across all namespaces.
+
+Manifests for read-only pods + logs in namespace `dev`:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pod-reader
+  namespace: dev
+rules:
+- apiGroups: [""]
+  resources: ["pods", "pods/log"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pod-reader-binding
+  namespace: dev
+subjects:
+- kind: User
+  name: jane
+  apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: Role
+  name: pod-reader
+  apiGroup: rbac.authorization.k8s.io
+```
+
+**K20 — ndots and slow external DNS**
+A pod's `/etc/resolv.conf` by default contains `options ndots:5` plus search domains (`ns.svc.cluster.local`, `svc.cluster.local`, `cluster.local`). The resolver appends search domains to any name with **fewer than 5 dots** before trying it as absolute. So `example.com` (1 dot) generates 4 queries — `example.com.<ns>.svc.cluster.local`, `example.com.svc.cluster.local`, `example.com.cluster.local`, then `example.com` — and since the first three aren't in the `cluster.local` zone, CoreDNS forwards them upstream, where they bounce around external resolvers before NXDOMAIN. With A+AAAA lookups that's up to 8 round trips → multi-second latency.
+**Fix with dnsConfig:**
+
+```yaml
+spec:
+  dnsPolicy: ClusterFirst
+  dnsConfig:
+    options:
+    - name: ndots
+      value: "1"
+```
+
+With `ndots:1`, names containing a dot (`example.com`) are tried as absolute first, while bare service names (`myservice`) still use the search path. Additional mitigations: use trailing-dot FQDNs (`example.com.`) or full service FQDNs, and deploy NodeLocal DNSCache.
+
+---
+
+# Development
+
+**D1 — rebase vs merge**
+`merge` integrates branch history with a merge commit, preserving the true history (non-destructive). `rebase` replays your commits on top of the target branch, producing a linear history but **rewriting commit SHAs**. Avoid rebasing any branch that others have already pulled (shared/published branches) — rewriting forces painful conflict resolution for everyone; also avoid it mid-review (force-pushes churn the PR). Rebase your *local/private* feature branches; merge (or squash-merge) into shared branches.
+
+**D2 — TCP vs UDP**
+**TCP:** connection-oriented (3-way handshake), reliable, ordered, flow- and congestion-controlled. Used by HTTP/HTTPS, SSH, SMTP. **UDP:** connectionless, best-effort, no ordering/delivery guarantees, minimal overhead/latency. Used by DNS, DHCP, NTP (also QUIC, VoIP/RTP).
+
+**D3 — Race condition**
+When the correctness of operations depends on timing/interleaving of concurrent accesses to shared state. Classic Go example — `counter++` is a non-atomic read-modify-write:
+
+```go
+var counter int
+for i := 0; i < 1000; i++ {
+    go func() { counter++ }() // lost updates: two goroutines read the same value
+}
+fmt.Println(counter) // often < 1000
+```
+
+Fix with a `sync.Mutex` or `atomic.AddInt64`; detect with `go run -race`. (A data race is one class of race condition; check-then-act bugs like "check balance, then withdraw" are another.)
+
+**D4 — Symmetric vs asymmetric encryption, and TLS**
+**Symmetric:** one shared secret key for encrypt/decrypt — fast (AES-GCM, ChaCha20); problem is key distribution. **Asymmetric:** keypair; public key encrypts / private key decrypts (or signs) — RSA, ECDSA/ECDH; slow but solves key exchange and identity. **In TLS:** the handshake uses asymmetric crypto — the server presents a CA-signed certificate (authenticating its identity) and ECDHE establishes a shared secret — then both sides derive **symmetric session keys** used with an AEAD cipher for all bulk data. Best of both: asymmetric for trust + key agreement, symmetric for speed.
+
+**D5 — Image layers and caching**
+Each Dockerfile instruction produces an immutable layer (a filesystem diff) stacked on the parent; layers are shared across images. Build cache invalidates for an instruction if its parent chain, the instruction, or referenced file checksums change — and **all subsequent layers rebuild**. Best practices: order instructions from least to most volatile; copy dependency manifests and install deps *before* copying source code; combine `RUN` commands; use `.dockerignore`; use multi-stage builds; pin base images (ideally by digest) for reproducibility.
+
+**D6 — Intermittent HTTP 503 triage (in order)**
+1. **Scope it:** which endpoints/instances, what % of requests, correlation with deploys, traffic spikes, or time patterns (check dashboards first).
+2. **Application logs** around failing timestamps for errors/panics.
+3. **Upstream health:** are all app instances healthy? LB/readiness health checks passing? Any instances flapping?
+4. **Dependencies:** DB connection pool exhaustion, downstream API timeouts, cache failures — a common 503 source ("backend unavailable").
+5. **Resource saturation:** CPU throttling, memory, thread/connection pools, file descriptors, LB connection limits, rate limiting.
+6. **Recent changes:** config, certs, autoscaling events; roll back if correlated with a deploy.
+
+**D7 — CAP theorem**
+In a distributed data system, when a **network partition (P)** occurs you must choose between **Consistency** (every read sees the latest write) and **Availability** (every request receives a response). Partition tolerance isn't optional in distributed systems, so the trade-off is C vs A *during partitions*.
+- **CP:** etcd / ZooKeeper — they refuse reads/writes rather than risk divergent state (which is why Kubernetes freezes without etcd quorum).
+- **AP:** Cassandra / DynamoDB-style systems — they keep serving (possibly stale) reads and accept writes on all sides of a partition, reconciling later.
+
+**D8 — Horizontal vs vertical scaling**
+**Vertical:** add CPU/RAM to the existing machine — simple, no app changes, but hard-capped by hardware and usually requires restart/downtime. **Horizontal:** add more instances — effectively unbounded, but requires the app to support it. Enabling patterns: stateless services with externalized state (sessions/DB), load balancing, autoscaling, data sharding/partitioning, asynchronous work via message queues, service discovery, shared-nothing architecture.
+
+**D9 — Environment variables**
+Named key–value pairs in a process's environment, used for configuration (12-factor style). To persist on Linux: add `export MYVAR="value"` to `~/.bashrc` (interactive shells) or `~/.profile` (login shells), or `/etc/environment` / `/etc/profile.d/*.sh` for system-wide; then `source` the file or open a new shell. Verify with `echo $MYVAR`.
+
+**D10 — JSON vs YAML**
+**JSON:** strict, typed, quote-and-brace data-interchange format. Advantage: universally and unambiguously parseable, fast, ideal for machine-to-machine APIs. **YAML:** indentation-based superset of JSON with comments, anchors, and multi-line strings. Advantage: far more human-readable/writable — the standard for configs (Kubernetes, CI pipelines). YAML's downside is indentation sensitivity and surprising type coercion (e.g., `no` → false).
+
+**D11 — REST API and HTTP methods**
+REST is an architectural style: resources identified by URIs, manipulated through a uniform HTTP interface, stateless interactions, representations (usually JSON). Methods: **GET** — read a resource; safe and idempotent, cacheable. **POST** — create a resource or trigger processing; *not* idempotent. **PUT** — fully replace a resource at a known URI; idempotent. **DELETE** — remove a resource; idempotent.
+
+**D12 — Version pinning**
+Fixing dependencies to exact versions (or committing lockfiles like `package-lock.json`, `go.sum`, `poetry.lock`, and pinning images by digest) instead of floating ranges. It matters for **reproducible builds**: the same commit always produces the same artifact, transitive dependencies can't silently drift, breaking minor updates and supply-chain compromises are blocked, and builds are auditable and rollback-safe.
+
+**D13 — Compiled vs interpreted**
+**Compiled:** source is translated to machine code ahead of time — fast execution, compile-time error checking. Examples: **C, Go** (also Rust, C++). **Interpreted:** source is executed by an interpreter/runtime at run time — flexible, portable, slower. Examples: **Python, JavaScript** (also Ruby, PHP). Nuance: Java/C# compile to bytecode executed by a JIT VM, blurring the line.
+
+**D14 — Reverse vs forward proxy**
+A **forward proxy** sits in front of *clients*: the server doesn't know the real client; used for egress control, filtering, anonymity. A **reverse proxy** sits in front of *servers*: the client doesn't know the real backend; used for TLS termination, load balancing, caching, auth, rate limiting. Examples: **Nginx** — reverse proxy/web server with TLS termination and static content; **HAProxy** — high-performance TCP/HTTP load balancer (Envoy/Traefik are common modern alternatives).
+
+**D15 — Deadlock and Coffman conditions**
+A deadlock is a state where threads block forever, each waiting for a resource held by another. All four **Coffman conditions** must hold simultaneously: (1) **Mutual exclusion** — resources are non-shareable; (2) **Hold and wait** — a thread holds resources while waiting for more; (3) **No preemption** — resources can't be forcibly taken; (4) **Circular wait** — a cycle of threads each waiting on the next. Breaking any one prevents deadlock — e.g., global lock ordering eliminates circular wait; `try_lock` with backoff eliminates hold-and-wait.
+
+**D16 — Eventual consistency and Cassandra**
+Eventual consistency: if no new updates occur, all replicas **converge** to the same value — reads may be stale in the interim, in exchange for availability and low latency. **Cassandra** offers **tunable consistency per operation**: write levels `ANY/ONE/LOCAL_QUORUM/QUORUM/ALL/EACH_QUORUM`; read levels `ONE/TWO/THREE/LOCAL_QUORUM/QUORUM/ALL` (plus `SERIAL` for linearizable reads via lightweight transactions/Paxos). **Read-after-write** is achieved by making R + W > RF — e.g., write at `QUORUM` and read at `QUORUM` guarantees the quorum sets overlap, so a read sees the latest write; `LOCAL_QUORUM` gives the same guarantee within a datacenter with lower latency. Convergence mechanisms: hinted handoff, read repair, and anti-entropy (`nodetool repair`).
+
+**D17 — mTLS**
+Mutual TLS: **both** peers present certificates and authenticate each other, instead of only the server. Handshake (TLS 1.3-style with client auth): (1) ClientHello; (2) ServerHello + server **Certificate** + **CertificateRequest** (asks for client cert) + **CertificateVerify** (proof of server private key); (3) client validates the server cert — chain to a trusted CA, hostname/SAN match, validity; (4) client sends its **Certificate** + **CertificateVerify** signature; (5) server validates the client cert the same way; (6) ECDHE key exchange derives symmetric session keys; both sides exchange Finished. Now both identities are cryptographically verified and traffic is encrypted. Common uses: **service meshes** (Istio/Linkerd sidecars for east–west traffic), internal microservice auth, etcd peer/client authentication, Kubernetes API server client certificates, zero-trust networks.
+
+**D18 — Hash tables**
+A hash table maps keys to indices of a bucket array via `hash(key) % capacity`. **Collisions** (two keys, same index) are resolved by:
+- **Chaining:** each bucket holds a linked list (or tree — Java 8 treeifies long buckets) of entries; simple, tolerates load factor > 1, deletion is easy.
+- **Open addressing:** store entries in the array itself, probing alternative slots (linear probing, quadratic probing, double hashing); better cache locality but needs tombstones for deletion and degrades as the load factor rises, forcing resize/rehash (amortized cost).
+
+**Complexity:** average **O(1)** for insert, lookup, and delete (with a good hash and bounded load factor); worst case **O(n)** — all keys collide into one bucket (chaining) or a long probe sequence (open addressing). Resizing is O(n) but amortized O(1) per operation.
+
+**D19 — Circuit breaker pattern**
+A wrapper around remote calls that fails fast when a dependency is unhealthy, preventing thread-pool exhaustion and cascading failures. Three states:
+- **Closed:** traffic flows normally; failures are counted in a sliding window.
+- **Open:** failure threshold exceeded → all calls fail immediately (no network attempt, fallback returned); a cooldown timer runs.
+- **Half-open:** after cooldown, a limited number of trial requests pass through; success closes the breaker, failure reopens it.
+
+It prevents cascade failure by cutting the retry/timeout amplification loop: upstream threads aren't blocked on a dead dependency, so the failure doesn't propagate and the dependency gets room to recover. **Relation to retries:** retries with **exponential backoff + jitter** handle transient errors, but blind retries amplify outages (retry storms); the breaker complements them — don't retry while open, use half-open probes as the recovery check, and pair with fallbacks. Implementations: Resilience4j, Envoy circuit breaking/outlier detection.
+
+**D20 — Optimistic vs pessimistic concurrency control**
+- **Optimistic:** assume conflicts are rare — read freely, validate at write time via a version check (MVCC / version column / compare-and-swap); on conflict, abort and retry. No locks held, great for read-heavy, low-contention workloads and long transactions.
+- **Pessimistic:** lock before accessing — block concurrent writers. Necessary under high contention on hot rows or when retries are unacceptable; requires short transactions to avoid blocking and deadlocks.
+
+Optimistic example (version column):
+```sql
+SELECT qty, version FROM items WHERE id = 1;          -- version = 42
+UPDATE items SET qty = qty - 1, version = version + 1
+ WHERE id = 1 AND version = 42;                        -- 0 rows updated → conflict → retry
+```
+Pessimistic example:
+```sql
+BEGIN;
+SELECT qty FROM items WHERE id = 1 FOR UPDATE;  -- row lock, others block
+UPDATE items SET qty = qty - 1 WHERE id = 1;
+COMMIT;
+```
+Rule of thumb: low contention / long read-modify-write cycles → optimistic; hot rows (e.g., flash-sale inventory) / must-not-fail critical sections → pessimistic.

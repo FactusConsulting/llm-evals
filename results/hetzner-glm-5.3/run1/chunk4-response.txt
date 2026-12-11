@@ -1,0 +1,460 @@
+# Go (20 questions)
+
+**G1 — Slices vs arrays; append past capacity**
+
+An array (`[3]int`) has a fixed size that is part of its type (`[3]int` ≠ `[5]int`), is a value type (assignment copies the whole contents), and lives inline. A slice (`[]int`) is a small descriptor — pointer to a backing array, `len`, `cap` — and is cheap to pass around; assignment copies the descriptor, so two slices can alias the same backing array.
+
+When `append` hits capacity, the runtime allocates a **new, larger backing array** (roughly doubling for small slices, ~1.25× for large ones), copies the elements over, and returns a slice header pointing at the new array. The old array is untouched, which is why you must always reassign: `s = append(s, x)`. Any other slices still referencing the old array will not see the appended elements.
+
+**G2 — `var x int` vs `x := 0`**
+
+`var x int` is a full declaration: explicit type, zero-value initialization, and legal at package scope. `x := 0` is short variable declaration: type inferred from the right-hand side, initialized immediately, and only legal **inside a function body**.
+
+You cannot use `:=`:
+- At package scope (outside any function).
+- To declare struct fields or when you need to declare only a type with no initializer.
+- When **no new variable** is on the left in the same scope (`x := 1` twice in the same scope is an error; `x, y := 1, 2` is fine if at least one of them is new — redeclaration).
+- Beware: `:=` in an inner block (e.g., inside `if`/`for`) **shadows** the outer variable, a classic bug source.
+
+**G3 — Goroutines and the GMP scheduler**
+
+A goroutine is a lightweight, runtime-scheduled task: ~2 KB initial stack (growable), created in hundreds of nanoseconds, with the Go runtime multiplexing thousands of them onto a few OS threads. An OS thread has a fixed multi-MB stack, is scheduled by the kernel, and context-switching it costs microseconds.
+
+GMP model:
+- **G** — goroutine (the work).
+- **M** — machine (an OS thread).
+- **P** — processor (a logical scheduler slot holding a run queue; there are `GOMAXPROCS` Ps).
+
+A G must hold a P to run on an M. Each P has a local run queue plus a global queue; idle Ps **steal work** from busy Ps. When a G blocks in a syscall, its M releases the P so other goroutines keep running; the netpoller integrates network I/O. Since Go 1.14, `sysmon` can **asynchronously preempt** long-running goroutines, so CPU-bound loops no longer starve the scheduler.
+
+**G4 — Channels; buffered vs unbuffered**
+
+A channel is a typed, thread-safe conduit for communication and synchronization between goroutines. An unbuffered channel (`make(chan T)`) is a rendezvous: a send blocks until a receiver is ready, and vice versa — the send *happens-before* the receive completes. A buffered channel (`make(chan T, n)`) has an internal queue of size n: sends succeed immediately while there's room; receives block while it's empty.
+
+**Sending to a full buffered channel blocks the sender** until another goroutine receives (frees a slot). If all goroutines are blocked, the runtime detects the deadlock and panics. Related semantics: receiving from a closed channel yields remaining buffered values, then the zero value with `ok == false`; **sending to a closed channel panics**; a nil channel blocks forever.
+
+**G5 — The context package**
+
+`context` carries deadlines, cancellation signals, and request-scoped values across API boundaries and goroutines. Every blocking/long-running operation should accept a `ctx context.Context` as its first argument and honor `ctx.Done()`.
+
+```go
+func fetch(ctx context.Context, url string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel() // always call cancel to release resources
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err // includes context.DeadlineExceeded on timeout
+	}
+	defer resp.Body.Close()
+	return io.ReadAll(resp.Body)
+}
+```
+
+`WithTimeout`/`WithDeadline`/`WithCancel` derive child contexts; cancellation propagates down the tree. `cancel()` must always be called (typically `defer`red) to avoid leaking the parent-tracking goroutine.
+
+**G6 — Interfaces; empty interface**
+
+Go uses **implicit, structural satisfaction**: a type satisfies an interface if it implements its method set — no `implements` declaration. Java/C# use **nominal** typing: you must declare the relationship. An interface value is a (dynamic type, dynamic value) pair; calling a method dispatches through an itab.
+
+`interface{}` (alias `any` since Go 1.18) is the empty method set, so **every type satisfies it**. Powerful: universal containers, `fmt`, `encoding/json`, and pre-generics generic-ish APIs. Dangerous: it erases all compile-time type information — you need runtime type assertions/switches, risk panics, and hit the classic "non-nil interface holding a nil pointer" trap. Since Go 1.18, prefer type parameters (`[T any]`) for type-safe generic code.
+
+**G7 — Memory model and goroutine visibility**
+
+The Go memory model only guarantees a read observes a write if there is a **happens-before** relationship, established by synchronization (channels, `sync`, atomics). This code has none, so:
+
+1. The compiler may hoist the load of `ready` out of the loop (it can prove no synchronization occurs), turning it into `for {}` — an infinite loop.
+2. Even if the loop exits, the CPU/compiler may have reordered `data = "hello"` after `ready = true`, so `data` may be empty or stale.
+
+Correct alternatives:
+
+```go
+// Channel: close happens-before receive completes
+done := make(chan struct{})
+go func() { data = "hello"; close(done) }()
+<-done
+fmt.Println(data)
+
+// Or atomics:
+var ready atomic.Bool
+go func() { data = "hello"; ready.Store(true) }()
+for !ready.Load() {}
+fmt.Println(data) // atomic ops provide the needed ordering
+```
+
+A `sync.Mutex` or `WaitGroup` around both the writes and the read works equally well.
+
+**G8 — Mutex vs RWMutex; sync.Map trade-offs**
+
+`sync.Mutex` is a single exclusive lock — one holder at a time. `sync.RWMutex` allows **many concurrent readers** OR one writer; a pending writer blocks new readers (writer-preferring) to prevent starvation. RWMutex has higher per-operation overhead (atomic counters, cache contention), so it only wins when reads heavily dominate *and* the read critical section is non-trivial; otherwise plain `Mutex` is often faster.
+
+`sync.Map` uses an atomic "read" map plus a mutex-guarded "dirty" map. It's optimized for **write-once/read-many** entries or goroutine-disjoint key sets — reads are essentially lock-free. Trade-offs: it's slower than `map + RWMutex` for write-heavy or churn-heavy workloads, untyped (`any` keys/values), and lacks `Len()`. Rule of thumb: default to `map` + `RWMutex`; reach for `sync.Map` only for the specific read-mostly patterns it was built for.
+
+**G9 — Go modules, go.mod/go.sum, tidy, MVS**
+
+`go.mod` declares the module's path, the Go version, and its direct requirements (`require`), plus `replace`/`exclude`/`retract` directives. `go.sum` holds **cryptographic hashes** of the module zips and go.mod files of everything in the dependency graph; the go command verifies downloads against it (and against the checksum database, sum.golang.org). It's not a lockfile — it's an integrity ledger.
+
+`go mod tidy` reconciles `go.mod`/`go.sum` with the actual imports: adds missing requirements, removes unused ones, prunes stale checksums.
+
+**Minimum Version Selection (MVS)**: for each module, the build uses the **highest version explicitly required anywhere** in the dependency graph. It's deterministic, reproducible without a lockfile, and "minimal" — it never upgrades a dependency beyond what some module asked for (unlike npm-style resolution that picks latest satisfying versions).
+
+**G10 — defer semantics and the loop gotcha**
+
+`defer` schedules a function call to run when the *surrounding function* returns (not the block). Arguments are **evaluated at defer time**, not at execution time. Multiple defers run in **LIFO** order (stack).
+
+Loop gotcha: defers accumulate until the function returns, so this leaks file handles:
+
+```go
+for _, f := range files {
+	fd, _ := os.Open(f)
+	defer fd.Close() // none close until the function exits
+}
+```
+
+Fix: wrap the body in a closure so each iteration gets its own function scope:
+
+```go
+for _, f := range files {
+	func() {
+		fd, _ := os.Open(f)
+		defer fd.Close()
+		// ...
+	}()
+}
+```
+
+(Related pre-1.22 gotcha: closures deferred in loops captured the shared loop variable; Go 1.22 made loop variables per-iteration.)
+
+**G11 — Pointers**
+
+A pointer (`*T`) is a variable holding the memory address of a `T`. Go has **no pointer arithmetic** (except via `unsafe`). The zero value of any pointer is `nil`. Create a pointer to a struct literal with `&`:
+
+```go
+p := &User{Name: "ada"} // *User
+q := new(User)          // also *User, pointing to zeroed User
+```
+
+`&T{...}` is idiomatic; `new` is mostly used for non-composite types or when you need a pointer to a zero value. Structs are values, so use pointers when you need shared mutation or to avoid copying large structs.
+
+**G12 — init()**
+
+`init()` is a special function taking no arguments and returning nothing, that the runtime calls automatically **after package-level variable initialization and before the package is "used"** — i.e., before `main()` runs, and before any importing package's initialization completes. Imported packages are fully initialized first (dependency order). You can't call `init()` explicitly.
+
+A package **can** have multiple `init()` functions, across multiple files and even multiple per file. Order: within a file, in declaration order; across files, in the order the files are presented to the compiler — build systems present them in **lexical filename order**, so effectively alphabetical by filename. Because ordering across files is subtle, avoid depending on inter-`init()` sequencing.
+
+**G13 — make vs new**
+
+- `new(T)`: allocates a zeroed `T` of **any type** and returns a pointer to it (`*T`). It does no initialization beyond zeroing — `new(map[string]int)` gives you a pointer to a *nil map*.
+- `make(T, ...)`: works **only with slices, maps, and channels** — types whose internals (backing array pointer, hash table, ring buffer) need runtime initialization. It returns an **initialized, ready-to-use `T`** (not a pointer):
+
+```go
+s := make([]int, 0, 100)        // len 0, cap 100
+m := make(map[string]int, 64)   // pre-sized hash table
+ch := make(chan int, 10)        // buffered channel
+p := new(int)                   // *int pointing to 0
+```
+
+**G14 — Error handling**
+
+`error` is a built-in interface: `type error interface { Error() string }`. The idiom: functions return the error as the **last return value**, and callers check it immediately:
+
+```go
+if err != nil {
+	return fmt.Errorf("loading config: %w", err) // %w wraps
+}
+```
+
+`==` compares only the immediate error value, so it **fails on wrapped errors**. `errors.Is(err, target)` walks the `Unwrap()` chain (and consults custom `Is` methods) to find a matching sentinel — use for sentinel comparison (`errors.Is(err, io.EOF)`). `errors.As(err, &target)` searches the chain for an error of a specific **type** and assigns it to target — use for extracting typed error details (e.g., `*net.OpError`). Both make error inspection robust under wrapping.
+
+**G15 — Composite types and zero values**
+
+| Type | Zero value | Notes |
+|---|---|---|
+| `map[K]V` | `nil` | reads OK (yield zero values), **writes panic**, `len` 0 |
+| `[]T` (slice) | `nil` | `len`/`cap` 0, `range`/`append` work fine |
+| `chan T` | `nil` | send/receive block forever; `close` panics |
+| `struct` | each field's zero value | recursively |
+
+Scalar zero values: `0`, `""`, `false`; pointer/interface/func zero value: `nil`. Go's design philosophy is that zero values are usable, which is why `var s []int` is immediately appendable but `var m map[K]V` needs `make` before writing.
+
+**G16 — Race conditions and the -race flag**
+
+A data race occurs when two goroutines access the same memory concurrently, at least one access is a write, and there's no synchronization ordering it — the result is undefined behavior.
+
+```go
+var counter int
+var wg sync.WaitGroup
+for i := 0; i < 1000; i++ {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		counter++ // DATA RACE: read-modify-write, unsynchronized
+	}()
+}
+wg.Wait()
+```
+
+`-race` enables the ThreadSanitizer-based detector: the compiler instruments memory accesses, and at runtime the detector tracks happens-before edges (vector clocks/shadow memory) and reports races it observes. It's **dynamic** — only catches races that actually execute — with significant overhead (~2–20× CPU, 5–10× memory), so run it in tests/CI, not production.
+
+Fixes: guard with `var mu sync.Mutex` around `counter++`; use `atomic.AddInt64(&counter, 1)`; or serialize through a channel (e.g., an accumulator goroutine that owns the counter and receives increments).
+
+**G17 — select**
+
+`select` waits on **multiple channel operations** simultaneously and proceeds with the first that can proceed. Unlike `switch` (which matches values against cases), `select` cases must be channel sends/receives and match on *readiness*. If **multiple cases are ready**, Go picks one via **uniform pseudo-random selection** — preventing starvation and avoiding accidental dependence on case order. `default` makes it non-blocking (proceed if nothing ready).
+
+Timeout pattern:
+
+```go
+select {
+case v := <-ch:
+	use(v)
+case <-time.After(2 * time.Second):
+	return errors.New("timed out")
+}
+```
+
+Or with cancellation: `case <-ctx.Done(): return ctx.Err()`.
+
+**G18 — Escape analysis**
+
+Escape analysis is a compile-time pass deciding whether a value can live on the **goroutine's stack** or must **escape to the heap**. A value escapes when the compiler can't prove its lifetime is confined to the current frame: its address is returned, it's stored in a heap object, captured by a closure that outlives the frame, sent to a channel, put in an interface (sometimes), or its size is dynamic/too large.
+
+Inspect with:
+
+```bash
+go build -gcflags='-m' ./...      # or -gcflags='-m -m' / '-m=2' for detail
+```
+
+It matters because stack allocation is nearly free (bump pointer, freed on return) while heap allocation costs the allocator, adds **GC pressure**, and hurts cache locality. Understanding escapes (e.g., preallocating, avoiding unnecessary pointer-taking/boxing) is a core Go performance skill.
+
+**G19 — Reflection**
+
+`reflect` provides runtime introspection. `reflect.Type` (via `reflect.TypeOf`) is the **static type metadata**: kind, methods, struct fields/tags, etc. `reflect.Value` (via `reflect.ValueOf`) wraps the **dynamic value**: you can read/write fields, call methods, iterate, and convert to/from interfaces.
+
+Costs: values must be boxed into `interface{}` (allocation), method/field lookup is by name at runtime, calls go through `Value.Call` (no inlining, heavy allocation) — typically 10–100× slower than direct code, and invisible to the compiler's optimizer.
+
+Justified for: serialization frameworks (`encoding/json`), ORMs, generic plumbing written before Go 1.18, and tooling. When performance or type safety matters, prefer **generics** (compile-time), **interfaces** (static dispatch), or **code generation** (easyjson, protobuf) — all of which move work to compile time.
+
+**G20 — go:embed**
+
+`//go:embed` embeds files into the binary at compile time, declared immediately above a package-level variable:
+
+```go
+import "embed"
+
+//go:embed config.yaml
+var config []byte // or string
+
+//go:embed static
+var staticFS embed.FS // whole directory tree
+```
+
+Single files can target `string`/`[]byte`; multiple files or directories must target `embed.FS`, which implements `io/fs.FS` (plus `ReadDirFS`/`ReadFileFS`) — so it plugs directly into `fs.WalkDir`, `http.FileServer(http.FS(staticFS))`, templates, etc.
+
+Limitations: only package-level vars; patterns are relative to the package directory — no `..`, no absolute paths, no escaping the module; files/dirs starting with `.` or `_` are excluded unless you use the `all:` prefix; data is read-only and baked into the binary (bigger binary, requires rebuild to update); symlinks that escape are ignored; the directive must be adjacent to the variable with no blank line.
+
+---
+
+# Rust (20 questions)
+
+**R1 — Ownership**
+
+Ownership is Rust's compile-time memory-management model — no GC, no manual free. The three rules:
+
+1. **Each value has exactly one owner** (a variable).
+2. **There is only one owner at a time** — assignment/passing a non-`Copy` value *moves* it; the old binding becomes unusable.
+3. **When the owner goes out of scope, the value is dropped** (deterministic destructor call, memory freed).
+
+Together with borrowing, this statically prevents double-frees, use-after-free, dangling pointers, and (with `Send`/`Sync`) data races — memory safety without runtime cost.
+
+**R2 — String vs &str**
+
+`String` is an owned, growable, heap-allocated UTF-8 buffer (essentially `Vec<u8>` with a UTF-8 invariant): pointer + length + capacity. `&str` is a borrowed, immutable *view* into string data (a fat pointer: pointer + length) — it can point at heap, static, or stack data.
+
+Signatures: **accept `&str`** for reading — it's maximally flexible because `String` derefs to `&str` (deref coercion), so callers can pass either. **Return `String`** when you produce new owned data; return `&str` only when returning a slice of an input parameter (with a lifetime tied to it). `&str` avoids forcing allocation/copying; `String` is needed when you must own, mutate, or outlive the borrow.
+
+**R3 — Borrowing and the borrow checker**
+
+Instead of transferring ownership everywhere, references let you *borrow* access. The rules:
+
+- Any number of **shared references `&T`** at the same time, **or**
+- exactly **one mutable reference `&mut T`** — never both simultaneously (aliasing XOR mutability).
+- References must always be valid — no dangling (the compiler guarantees the referent outlives the borrow).
+
+The borrow checker enforces this at compile time (with non-lexical lifetimes, based on liveness rather than lexical scopes). This eliminates data races, iterator invalidation, and use-after-free by construction: if you hold `&mut v`, nothing else can read or write `v` until you're done.
+
+**R4 — Result, Option, and `?`**
+
+`Result<T, E>` is `Ok(T) | Err(E)` — fallible operations. `Option<T>` is `Some(T) | None` — presence/absence. The `?` operator unwraps success values and, on failure, **returns the error/None from the enclosing function early** (converting error types via `From` for `Result`).
+
+```rust
+use std::fs;
+use std::io;
+
+fn read_file(path: &str) -> io::Result<String> {
+    let raw = fs::read_to_string(path)?; // Err => early return; Ok => bind
+    Ok(raw)
+}
+```
+
+`?` desugars roughly to: `match expr { Ok(v) => v, Err(e) => return Err(From::from(e)) }`. It makes error propagation as ergonomic as exceptions but fully explicit and type-checked.
+
+**R5 — Box, Rc, Arc**
+
+- **`Box<T>`**: unique ownership of a heap-allocated `T`. Use for large values, recursive types (which need indirection to have a known size), trait objects (`Box<dyn Trait>`), and moving heavy data cheaply.
+- **`Rc<T>`**: reference-counted shared ownership, **single-threaded** (non-atomic counter, so `Rc` is neither `Send` nor `Sync`). `Rc::clone` just bumps the count; the value drops when the count hits zero. Use for shared, read-mostly structures in one thread (DAGs, caches, shared config).
+- **`Arc<T>`**: atomically reference-counted — safe to share **across threads**. Use for multi-threaded shared ownership, typically as `Arc<Mutex<T>>` or `Arc<RwLock<T>>` when mutation is needed.
+
+Rule of thumb: Box when one owner suffices, Rc within a thread, Arc across threads.
+
+**R6 — Traits; dyn Trait vs T: Trait**
+
+Traits define shared behavior with default methods, associated types/constants, and can be implemented for foreign types via your own types — but satisfaction is **explicit** (`impl Trait for Type`), unlike Go's implicit structural interfaces. Rust traits are also more powerful: associated types, generics, supertraits, and no vtable requirement.
+
+- **Trait object `dyn Trait`**: a fat pointer (data pointer + vtable) enabling **dynamic dispatch** — one call site, many concrete types at runtime. Requires dyn-compatibility (object safety): no generic methods, no `Self`-by-value returns, etc. Small dynamic cost per call, no code bloat.
+- **Generic `T: Trait` / `impl Trait`**: **static dispatch** via monomorphization — a specialized copy of the function per concrete type, inlinable, zero runtime overhead, at the cost of compile time and binary size.
+
+Go sits in between: interfaces are implicit but always dynamically dispatched (though the compiler can devirtualize in some cases).
+
+**R7 — Lifetimes**
+
+Every reference has a lifetime — a static region in which the borrow is guaranteed valid. The function can return either `x` or `y`, so the compiler cannot infer *which* input the output borrows from, and there's no single input lifetime it can assign to the return value. Fix by declaring that the output borrows from **both** inputs:
+
+```rust
+fn longest<'a>(x: &'a str, y: &'a str) -> &'a str {
+	if x.len() > y.len() { x } else { y }
+}
+```
+
+`'a` means: the returned reference is valid only as long as *both* `x` and `y` are — concretely, the shorter of the two. Lifetimes are a compile-time proof obligation, not runtime cost; elision rules let you omit them in most simple cases.
+
+**R8 — Send and Sync**
+
+`Send` and `Sync` are **auto marker traits**: the compiler derives them structurally. `Send`: ownership of `T` can be safely transferred across threads. `Sync`: `&T` is `Send`, i.e., `T` can be safely shared by reference across threads.
+
+`Rc<T>` is neither: its reference count is a plain non-atomic integer. If two threads cloned an `Rc` concurrently, the increments would race, the count could be wrong, and you'd get a **double free or leak** — memory unsafety, which Rust forbids, so `Rc` is statically marked `!Send`/`!Sync`.
+
+`Arc<T>` performs all count updates with **atomic operations** (`fetch_add`/`fetch_sub` with Acquire/Release ordering), so concurrent `clone`/`drop` is sound. Note `Arc<T>` is only `Send + Sync` when `T: Send + Sync` — the counting is safe, but the contained data must be too (hence `Arc<Mutex<T>>` for mutation).
+
+**R9 — async/await under the hood**
+
+A `Future` is a lazy state machine:
+
+```rust
+trait Future {
+	type Output;
+	fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output>;
+}
+```
+
+`async fn`/`async` blocks compile into an anonymous enum-like state machine: each variant holds the locals live across an `.await` point. `poll` advances the machine to the next await or completion; when it can't proceed, it registers a **`Waker`** (from `Context`) and returns `Poll::Pending`. The **executor** (Tokio) owns the task queue, polls ready futures, parks threads when idle, and invokes wakers when I/O events (epoll/kqueue/IOCP via a reactor) or timers fire — multiplexing millions of tasks onto a small thread pool.
+
+vs goroutines: Rust futures are **stackless** state machines (Go goroutines are stackful with growable stacks); scheduling is **cooperative** — a task must yield at an `.await`, so a CPU-bound task starves its worker (Go preempts goroutines); the runtime is a **library** you choose, not baked into the language; and blocking syscalls must be offloaded (`spawn_blocking`) whereas Go's runtime transparently handles them.
+
+**R10 — unsafe**
+
+`unsafe` opts out of certain compile-time guarantees while keeping everything else. Inside an unsafe block you can:
+
+1. **Dereference raw pointers** (`*const T`/`*mut T`) — no null/aliasing/alignment checks.
+2. **Call `unsafe` functions and FFI (`extern "C"`) functions** — including all C library calls.
+3. **Read/write `static mut` variables** — no cross-thread synchronization guaranteed.
+   (Also: implement `unsafe` traits like `Send`/`Sync`, and access union fields.)
+
+Justified for: FFI bindings, building safe abstractions over low-level primitives (the internals of `Vec`, `Mutex`, memory allocators, mmap), embedded/OS interaction, and hot kernels where you've *proven* invariants the compiler can't. Best practice: keep `unsafe` blocks tiny, document the invariants they rely on (`// SAFETY:` comments), and wrap them in a safe API so unsafety can't leak.
+
+**R11 — Pattern matching**
+
+`match` compares a value against patterns — literals, ranges, destructuring (tuples, structs, enums), bindings with `@`, and `if` guards — and the compiler **enforces exhaustiveness**: every possibility must be covered (often via `_`), or it won't compile. This is especially powerful with enums: adding a variant causes compile errors at every match site. All arms must return the same type.
+
+`if let` handles a **single pattern** with an optional `else` — concise when you care about one case and want to ignore the rest; it does *not* enforce exhaustiveness. Use `match` when the set of cases matters (especially enums), `if let` for "if this shape, do this."
+
+**R12 — Vec<T> vs [T; N]**
+
+`[T; N]` is a fixed-size array: length `N` is part of the type, known at compile time, stored inline (on the stack if a local), and `Copy` if `T: Copy`. `Vec<T>` is a growable, heap-allocated buffer described by a (pointer, length, capacity) triple.
+
+When `push` finds `len == capacity`, `Vec` allocates a **new buffer with roughly double the capacity** (amortized growth strategy), moves/copies all elements into it, frees the old buffer, and updates its pointer/capacity. This makes `push` **amortized O(1)** — occasional O(n) reallocations averaged over many pushes. Existing element addresses may change on reallocation, which is one reason the borrow checker prevents holding references across a `push`.
+
+**R13 — Enums; Option<T>; no null**
+
+Rust enums are **algebraic data types (sum types)**: each variant can carry its own data — `enum Shape { Circle(f64), Rect { w: f64, h: f64 }, Point }` — and are consumed via exhaustive pattern matching. C enums are just named integer constants; Java enums are fixed instances of a class (methods/fields shared across variants, no per-variant payloads).
+
+`Option<T>` is `Some(T) | None`. Rust has no null because references are guaranteed non-null; absence must be represented explicitly, forcing the compiler to make you handle the `None` case — eliminating the "billion-dollar mistake" of null pointer dereferences at compile time. It's essentially free: the niche optimization packs `Option<&T>`/`Option<Box<T>>` into a single pointer-sized word.
+
+**R14 — impl blocks**
+
+`impl Type { ... }` defines methods and associated items for a type:
+
+- `&self` — borrows immutably (read-only method; many callers can hold it simultaneously).
+- `&mut self` — borrows exclusively (mutating method).
+- `self` — takes ownership (consuming method; used to transform or deconstruct: `fn into_bytes(self) -> Vec<u8>`).
+
+**Associated functions** have no `self` parameter — e.g., `String::new()`, `Vec::with_capacity(n)` — analogous to static methods, called with `Type::function()` syntax. They often serve as constructors. An impl block can also define associated `const`s and types, and traits get their implementations via `impl Trait for Type`.
+
+**R15 — derive**
+
+`#[derive(...)]` is a built-in **proc macro** that generates trait implementations from the type's structure. Common: `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`, and third-party ones like serde's `Serialize`/`Deserialize`.
+
+You **cannot** derive a trait when:
+- The trait isn't derivable — it needs logic the compiler can't synthesize: `Display`, `Drop`, `Iterator`, `Fn`, etc.
+- The derived semantics would be wrong — e.g., `PartialEq` comparing only some fields, or `Default` with no sensible zero value.
+- The fields don't support it — `Clone` requires all fields `Clone`; `Copy` requires all fields `Copy` **and** the type must not implement `Drop` (a destructor is incompatible with bitwise copying).
+
+**R16 — Cow (clone on write)**
+
+`Cow<'a, T>` (where `T: ToOwned`) is an enum: `Borrowed(&'a T)` or `Owned(T::Owned)`. It lets a function work with either borrowed input or an owned copy, **allocating only if modification is actually needed**:
+
+```rust
+use std::borrow::Cow;
+
+fn sanitize(input: &str) -> Cow<'_, str> {
+	if input.contains(' ') {
+		Cow::Owned(input.replace(' ', "_")) // allocate only when necessary
+	} else {
+		Cow::Borrowed(input) // zero allocation: pass the reference through
+	}
+}
+```
+
+Callers pass `&str`; `Cow` derefs to `&str` so it's transparent to use. It's ideal for transformation pipelines where the common case is "no change needed" — avoiding a clone/allocation per call — while still supporting the rare mutating path. Common in parsers, path normalization, and APIs that want zero-copy fast paths.
+
+**R17 — Module system**
+
+- `mod foo;` **declares** a module, telling the compiler to load it — from `src/foo.rs` or `src/foo/mod.rs` (inline `mod foo { ... }` also works).
+- `use path::Item;` **imports** names into scope (it doesn't declare anything — no `use`, no inclusion).
+- `pub` controls **visibility**: `pub`, `pub(crate)`, `pub(super)`, `pub(in path)`.
+
+File mapping: `src/main.rs`/`src/lib.rs` is the crate root; a module `foo` declared in the root loads `foo.rs` (or `foo/mod.rs`), and `foo`'s own submodules live inside the `foo/` directory. Every file must be reachable through the `mod` tree — files aren't auto-included.
+
+**2015 → 2018 edition changes**: 2018 allowed `foo.rs` alongside a `foo/` directory (killing the `mod.rs` requirement), removed the need for `extern crate` declarations, and made paths uniform — `use` paths now start from the crate root (`crate::...`) or are relative (`self::`, `super::`), rather than the 2015 root-relative behavior.
+
+**R18 — Pin and Unpin**
+
+`Pin<P>` wraps a pointer type `P` and guarantees the pointed-to value **will not be moved again** after pinning (before it's dropped). It exists because of **self-referential structs**: a struct holding a pointer/reference into its own fields. If such a value were moved (memcpy'd), the internal reference would still point at the *old* address — instant unsoundness. The borrow checker can't reason about "points into myself," so the guarantee is enforced via the type system instead.
+
+This is essential for async: an `async fn`/block compiles to a state machine whose locals live across `.await` points; if a local is borrowed by a future being awaited, the state machine effectively holds references into **its own** storage. That's why `Future::poll` takes `self: Pin<&mut Self>` — the future must be pinned (usually `Pin<Box<T>>` via `Box::pin`, or pinned on the stack by the executor) before it can be polled.
+
+**`Unpin`** is an auto trait meaning "safe to move even while pinned." Almost every type you write is `Unpin`, so `Pin` imposes no burden on them. The exceptions are `!Unpin` types — chiefly compiler-generated futures and self-referential types — which are exactly the ones requiring pinning.
+
+**R19 — Macros**
+
+- **Declarative (`macro_rules!`)**: pattern-match on token trees and expand via templates. No AST manipulation — purely syntactic rewriting, which limits expressiveness (no type awareness, awkward recursion/`tt`-munching). Examples: `vec!`, `println!`. Fully **hygienic** for locals.
+- **Procedural**: ordinary Rust functions operating on `TokenStream`s, compiled in a special `proc-macro` crate. Three kinds:
+  - **derive** (`#[derive(Serialize)]`) — add impls to an existing type;
+  - **attribute** (`#[tokio::main]`, `#[test]`) — wrap/transform the annotated item;
+  - **function-like** (`sqlx::query!(...)`) — custom input syntax producing arbitrary output.
+
+**Hygiene**: identifiers introduced inside a `macro_rules!` expansion live in a distinct syntax context — they can't collide with or accidentally capture variables at the call site (a macro can't silently read your local `x` unless you pass it in). Proc macros receive tokens with spans, so hygiene is weaker/more manual — they see call-site tokens and must be careful about generated identifiers.
+
+**R20 — Zero-cost abstractions**
+
+The principle: an abstraction should impose no runtime penalty compared to the equivalent hand-written low-level code — "you don't pay for what you don't use, and what you do use, you couldn't hand-code better."
+
+- **Generics/monomorphization**: `fn max<T: Ord>(a: T, b: T)` is stamped out at compile time into a specialized version per concrete type. Dispatch is **static**, calls are direct and inlinable — no vtables, no boxing (contrast Java's erasure/boxing or Go's interface dispatch).
+- **Static trait dispatch**: `fn f(x: impl Iterator<Item = u32>)` resolves at compile time; inlining lets LLVM see through the abstraction and optimize across it.
+- **Iterators**: `v.iter().filter(|x| **x % 2 == 0).map(|x| x * x).sum()` is lazy and **fused** into a single tight loop by the optimizer — bounds checks are elided (the iterator provably stays in range), no intermediate collections are built. Benchmarks routinely show it matching or beating a hand-written `for` loop, i.e., the same machine code a C programmer would write.
+
+The costs are shifted to **compile time and binary size** (monomorphization bloat), which is the explicit trade: when that's unacceptable, `dyn Trait` offers dynamic dispatch at a small runtime cost.

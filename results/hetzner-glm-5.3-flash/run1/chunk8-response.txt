@@ -1,0 +1,249 @@
+# Cloud Infrastructure Architecture
+
+**CL1 — IaaS / PaaS / SaaS**
+- **IaaS**: Provider supplies virtualized compute, network, storage; you manage OS, runtime, apps, data. *Example: AWS EC2.*
+- **PaaS**: Provider also manages the runtime/platform; you deploy code and data only. *Example: Azure App Service (or AWS RDS for managed databases).*
+- **SaaS**: Complete application delivered to end users; you only configure it and manage your data/users. *Example: Microsoft 365.*
+The distinction is essentially "who manages which layer of the stack" — responsibility moves from you (IaaS) to the provider (SaaS).
+
+**CL2 — Shared Responsibility Model**
+The provider is responsible for security *of* the cloud (physical, hardware, hypervisor, managed service internals); you are responsible for security *in* the cloud (data, identities, configuration).
+- **IaaS VM**: Provider ends at the hypervisor/physical layer. You own: OS patching, hardening, firewall config, IAM, encryption, data.
+- **Managed Kubernetes (EKS/AKS/GKE)**: Provider owns the control plane (API server, etcd, HA). You own: node OS patching (unless fully managed node pools), workload security, RBAC, pod security policies/admission, network policies, secrets, data.
+- **SaaS (M365)**: Provider owns nearly everything. You own: tenant configuration, identity/hybrid identity, conditional access, DLP, data classification, client endpoints, backup of your data.
+
+**CL3 — VPC, Subnet, Security Group, NACL**
+- **VPC**: Your private, isolated network segment in a region (CIDR block you control).
+- **Subnet**: A sub-range of the VPC tied to an AZ; public (routed to internet) vs private.
+- **Security Group (SG)**: Instance/ENI-level firewall, **stateful**, allow-rules only, evaluated on the instance.
+- **NACL**: Subnet-boundary firewall, **stateless**, allow *and* deny rules, evaluated by rule number order.
+Layering: traffic hits the NACL at the subnet edge first, then the SG at the instance. **Stateful** (SG) means return traffic is automatically allowed; **stateless** (NACL) means you must explicitly allow return traffic on ephemeral ports — a common source of broken connections.
+
+**CL4 — Multi-Account Strategy**
+- **Landing zone**: A pre-built, governed multi-account baseline — identity federation, centralized logging, network topology, guardrails, standardized account vending.
+- **Organizational Units**: Group accounts by function/environment (e.g., Security, Network, Shared Services, Workloads→Prod/NonProd, Sandbox) for policy inheritance.
+- **Guardrails**: Preventive controls (SCPs / Azure Policy — deny disallowed regions, block public S3, require tags) and detective controls (Config/Azure Policy audit, Security Hub).
+- **Shared networking**: A dedicated network account hosting a **Transit Gateway** (AWS) or **hub VNet with NVA** (Azure hub-and-spoke); workload accounts attach as spokes; centralized egress/inspection.
+- **Centralized logging**: CloudTrail/Config/audit logs from all accounts shipped to an immutable **log-archive account** nobody can delete from.
+- **Why not single account**: No blast-radius isolation (one compromised credential = everything), no environment separation (prod/test share quotas and IAM), no cost allocation, permission sprawl, and effectively impossible to safely decompose later.
+
+**CL5 — Infrastructure as Code**
+IaC = declarative (or programmatic) definition of infrastructure in version-controlled code, enabling review, repeatability, drift detection, and automation.
+- **Terraform/OpenTofu**: Cloud-agnostic HCL, huge provider ecosystem, explicit state files, plan/apply workflow. *Choose for multi-cloud or as a single standard tool across clouds.*
+- **Pulumi**: Real programming languages (TS/Python/Go) — loops, tests, abstractions, DRY. *Choose with strong software-engineering culture or complex logic.*
+- **CloudFormation/Bicep**: Native, no state file to manage (AWS/Azure tracks it), best day-0 support for new services, deep integration. *Choose for single-cloud shops standardizing on native tooling.*
+- **Crossplane**: Kubernetes CRDs as the control plane; continuous reconciliation; enables self-service platform APIs ("claim a database"). *Choose when building an internal developer platform on K8s.*
+
+**CL6 — Autoscaling Patterns**
+- **HPA**: Scales *pod count* on metrics (CPU/memory/custom Prometheus metrics).
+- **VPA**: Adjusts pod *requests/limits* (right-sizing; typically recommend-mode or with restart).
+- **Cluster Autoscaler**: Adds/removes *nodes* when pods are unschedulable or nodes are underutilized.
+- **KEDA**: Event-driven autoscaler — scales on *external* metrics (Kafka lag, queue depth, Redis length, cron) via ScaledObjects; supports **scale-to-zero**.
+Use **KEDA over HPA** when the scaling signal lives outside Kubernetes (queue/event backlogs), when you need scale-to-zero, or when event-driven bursty workloads don't correlate with CPU/memory.
+
+**CL7 — Multi-Region DR Design**
+- **First define RPO/RTO per tier** (e.g., Tier-1: RPO≈0, RTO<15min; Tier-3: RPO 24h, RTO 8h).
+- **Active-active**: Both regions serve traffic; requires conflict-free data layer (or single-writer with fast promotion); ~2x cost; best RTO/RPO.
+- **Active-passive**: Primary + standby; cheaper; failover via DNS.
+- **Database replication**: **Sync** = RPO 0 but adds write latency — practical only within low-latency distance (multi-AZ, not cross-region). **Async** = RPO of seconds-to-minutes, suitable cross-region; use managed replication (Aurora Global Database, Cosmos DB multi-region, SQL geo-replication).
+- **DNS failover**: Route 53 / Traffic Manager health-checked failover or latency routing; keep TTLs low (60s) so failover propagates.
+- **State management**: Keep app tier stateless; externalize sessions to replicated Redis; cross-region replicate object storage (S3 CRR) and queues; automate infrastructure deployment in the second region via IaC (never "build it during a disaster").
+- **Patterns**: **Pilot light** = data replicated, minimal core running, spin up on failover (RTO: hours; cheapest). **Warm standby** = scaled-down full stack always running, scale up on failover (RTO: minutes). **Multi-site active-active** = full capacity in both regions (RTO≈0, RPO≈0, ~2x cost).
+
+**CL8 — GitOps**
+GitOps: Git is the single source of truth for desired state; an in-cluster **agent pulls and reconciles** actual state toward Git (pull, not push); everything declarative, versioned, auditable.
+- **ArgoCD**: Strong UI, Application/AppProject CRDs, app-of-apps pattern for multi-tenancy, sync waves/hooks, good for platform teams managing many apps.
+- **FluxCD**: Modular GitOps Toolkit controllers (source/kustomize/helm-controller), lighter-weight, GitOps-native image automation, OCI artifact support.
+- **Secrets in Git**: Never plaintext. Options: **Sealed Secrets** (encrypt with cluster public key, only the cluster decrypts), **External Secrets Operator** (Git holds only references; secrets sync from Vault/AWS Secrets Manager/Azure Key Vault), **SOPS + age/KMS** (encrypted values committed to Git).
+- **Drift**: The controller detects divergence and **reverts manual changes** (self-heal) — the manual change is overwritten on the next reconcile. Configure alerts on drift; emergency changes should go through Git or a documented break-glass procedure that is reconciled back afterward.
+
+**CL9 — Stateful Legacy App on Kubernetes**
+- **StatefulSet**: Stable pod identity (app-0, app-1…), ordered startup/termination, per-pod PVCs via `volumeClaimTemplates` — matches the ordered-startup requirement.
+- **Storage**: A **local-storage StorageClass** (local PVs / local-path) for low latency. Local PVs bind to specific nodes, so use node affinity/topology constraints and plan for node-failure scenarios (data gravity means pods can't freely reschedule — accept it or replicate data).
+- **Headless Service** (`clusterIP: None`): Gives each pod a stable DNS name (pod-0.svc.namespace) for peer discovery and client pinning.
+- **Init containers**: Wait for dependencies (DB, license server), fix volume permissions, and **copy config files from ConfigMaps into the exact filesystem paths** the app expects before the main container starts.
+- **ConfigMaps as volume mounts**: Mount at specific paths (use `subPath` where a single file must land in an existing directory — note subPath mounts don't live-update).
+- **Sticky sessions**: Service `sessionAffinity: ClientIP` or ingress-level affinity.
+- **PodDisruptionBudget**: `minAvailable` to prevent node drains/maintenance from taking down quorum or all replicas simultaneously.
+
+**CL10 — Service Account vs Workload Identity vs IRSA**
+- **Kubernetes Service Account**: In-cluster identity for pods (token for the K8s API).
+- **Workload Identity**: Federating that in-cluster identity to cloud IAM (Azure Workload Identity, GKE Workload Identity) so pods get cloud permissions without stored credentials.
+- **IRSA (AWS)**: The cluster's OIDC provider is trusted by an IAM role; a service account annotation maps pods to that role; pods receive short-lived, automatically rotated credentials scoped to that role.
+**Why mounting static cloud keys is bad**: long-lived, broadly scoped secrets leak via images, env vars, logs, and volume dumps; rotation is manual; blast radius is huge. **Federation** solves it: the pod presents a short-lived OIDC token, the cloud STS exchanges it for narrowly scoped temporary credentials — nothing secret is stored, everything is auditable and per-workload.
+
+**CL11 — Object vs Block vs File Storage**
+- **Object (S3/Blob)**: REST API, flat namespace, effectively unlimited scale, extremely high durability (S3 Standard: 99.999999999% — 11 nines, across ≥3 AZs), ms-level HTTP latency. *Use for*: unstructured data, backups, static content, data lakes, media.
+- **Block (EBS/Managed Disk)**: Fixed-size volumes attached to VMs, low single-digit-ms latency, durability via in-AZ replicas (~99.8–99.9% annual durability — protect with snapshots). *Use for*: OS disks, databases, transactional workloads.
+- **File (EFS/Azure Files)**: Shared NFS/SMB filesystem, concurrent multi-client access, elastic, multi-AZ. *Use for*: shared content, home directories, lift-and-shift apps needing POSIX/SMB semantics.
+
+**CL12 — Zero-Trust Kubernetes**
+Zero trust = no implicit trust based on network location; every request is authenticated, authorized, and encrypted.
+- **NetworkPolicies**: Default-deny east-west; allowlist by namespace/label; Cilium for L7-aware policy.
+- **Service mesh (Istio/Linkerd)**: mTLS for all pod-to-pod traffic with SPIFFE workload identities; L7 authorization policies.
+- **Pod identity**: IRSA / workload identity federation — no shared cloud credentials.
+- **Admission control (OPA Gatekeeper/Kyverno)**: Enforce no-privileged pods, pinned image tags, approved registries, required labels — policy-as-code at deploy time.
+- **Image signing**: Cosign/Sigstore signatures verified at admission (Kyverno `verifyImages`, Connaisseur) — only signed, scanned images run.
+- **Runtime security**: Falco/Tetragon syscall anomaly detection, seccomp profiles, read-only root filesystems.
+- **Secrets**: External Secrets Operator + Vault/KMS-backed etcd encryption; no plaintext secrets in manifests.
+**vs perimeter model**: Traditional security trusts "inside" the network and hardens the boundary; zero trust assumes breach, authenticates every workload identity, microsegments everything, and encrypts all traffic — the network location grants nothing.
+
+**CL13 — CDN**
+A CDN is a geographically distributed set of edge servers that cache content close to users. DNS/anycast routes each user to the nearest PoP; the edge serves cached objects per cache-control/TTL rules and fetches from origin on miss; dynamic content can be accelerated via optimized backbone routes and nearby TLS termination. *Examples*: AWS CloudFront, Azure Front Door, Google Cloud CDN. **Use a CDN** for static assets, global audiences, latency-sensitive delivery, streaming, origin offload, and edge security (WAF/DDoS). **Skip it** for small regional user bases, internal apps, or when origin is already close to all users.
+
+**CL14 — Regions and Availability Zones**
+A **region** is a geographic deployment area; an **availability zone** is one or more physically independent datacenter clusters within it — separate power, cooling, networking — connected by low-latency (~1–2ms) high-bandwidth links. Deploying across multiple AZs survives AZ-level failures (power, flood, fire) with minimal latency penalty. **Zonal** resources (EBS volume, a zonal VM, a zonal IP) are pinned to one AZ and fail with it; **regional** resources (S3, multi-AZ managed databases, regional load balancers) automatically span AZs within the region.
+
+**CL15 — Managed Databases**
+The provider handles: provisioning, hardware/host maintenance, OS patching, DB engine minor (and often major) patching, automated backups and point-in-time restore, multi-AZ failover/replication, monitoring metrics, and encryption at rest options. You still handle: schema design, query optimization, user/permission management, parameter tuning, capacity planning, and your data. Trade-off: less control (limited versions, features, filesystem access) and a cost premium versus running the engine yourself on a VM — where you'd own *all* of the above including backup scripts, HA, and 3 a.m. patching.
+
+**CL16 — Cloud IAM**
+- **User**: Long-term identity for a person or (badly) a workload, with permanent credentials.
+- **Group**: Collection of users; attach policies to the group, not individuals.
+- **Role**: Assumable identity granting **temporary** credentials — used by services, cross-account access, and federated humans; no long-term keys.
+- **Policy**: JSON document of allow/deny statements (identity-based or resource-based), evaluated with explicit deny > allow > default deny.
+**Least privilege**: grant only the actions needed on only the resources needed, for only the time needed. Apply by: starting minimal and adding on demonstrated need, using roles over users, permission boundaries and SCPs as guardrails, condition keys (MFA, IP, VPC), just-in-time elevation, avoiding `*` wildcards, and continuous review with IAM Access Analyzer / credential reports.
+
+**CL17 — Serverless**
+Serverless (FaaS): provider runs your code in response to events, scales automatically (including to zero), bills per invocation/duration, and hides all server management. AWS Lambda, Azure Functions, and Google Cloud Functions are broadly equivalent: event triggers (HTTP, queues, storage, schedules), memory/timeout limits, per-ms billing. **Cold start**: the first invocation after idle pays container/runtime initialization latency (tens of ms to seconds — worst for JVM/.NET; mitigated by provisioned concurrency, SnapStart, lighter runtimes). **Poor fit**: sustained high steady throughput (containers/VMs cheaper), long-running jobs (timeout limits), strict ultra-low-latency SLOs, stateful long-lived connections, GPU workloads, and apps with heavy local filesystem/state dependencies.
+
+**CL18 — Kubernetes Ingress Options**
+- **Ingress resource**: L7 routing spec implemented by a controller (NGINX, ALB controller, Traefik); provider-specific behavior lives in **annotations**; TLS terminated at the controller/LB using a K8s Secret or ACM cert.
+- **Gateway API**: The modern standard — `GatewayClass`/`Gateway`/`HTTPRoute` with role-oriented separation (infra owner defines Gateway; app teams own Routes), cross-namespace routing, TCP/UDP/TLS/GRPC support, portable config.
+- **Cloud LB via annotations**: `type: LoadBalancer` Services create NLB/ALBs directly (L4, per-service LBs — costly at scale) or configure the ingress controller's LB.
+- **Mesh ingress gateway** (Istio/Linkerd): Entry point into the mesh; mTLS can extend from the edge all the way to pods; rich traffic management (retries, canary, fault injection).
+TLS termination layers: at the cloud LB (ACM), at the ingress controller pod (Secret), TLS passthrough to the app, or terminate at the mesh gateway and re-encrypt internally. **Choose Gateway API over Ingress** when you need L4/GRPC routing, header/weight-based traffic splitting, multi-team RBAC separation of routing concerns, or vendor-portable configuration instead of annotation soup.
+
+**CL19 — Cost Optimization ($80k/month)**
+1. **Visibility first**: Enforce tagging (owner/env/cost-center) via policy-as-code; enable CUR/Azure Cost Management; allocate 100% of spend.
+2. **Commitments**: Baseline steady-state usage → **Savings Plans / Reserved Instances** for predictable load (1-yr no-upfront to 3-yr partial); **Spot** for stateless, batch, CI, and fault-tolerant workloads (60–90% off) with checkpointing.
+3. **Right-sizing**: P95 CPU/memory analysis, downsize overprovisioned instances, migrate to Graviton/ARM where possible.
+4. **Storage tiering**: Lifecycle policies to S3-IA / Intelligent-Tiering / Glacier / Deep Archive; gp3 over gp2; delete orphaned volumes, stale snapshots/AMIs.
+5. **Idle resources**: Unattached disks, idle LBs/NAT gateways, unused elastic IPs; dev/test auto-stop schedules (nights/weekends).
+6. **FinOps process**: Monthly review cadence per team, anomaly alerts, budgets with notifications, unit economics (cost per customer/transaction), KPIs (commitment coverage %, utilization %).
+7. **Showback → chargeback**: Report costs per team first, then allocate shared costs (TGW, support) by usage drivers and move to internal billing.
+**Tools**: Cost Explorer/Cost Management, Kubecost/OpenCost for K8s, CloudHealth/Vantage for multi-cloud, Karpenter/spot managers, and tag-enforcement in CI/CD.
+
+**CL20 — Multi-Cloud Strategy**
+- **Abstraction layers**: Keep workloads portable — containers, K8s as the common runtime, OSS middleware (Kafka over Kinesis, Postgres over DynamoDB) — but accept that managed-service depth is inherently non-portable.
+- **Kubernetes**: Use upstream-conformant clusters; minimize dependence on provider-specific add-ons (or consciously accept that lock-in).
+- **Terraform/OpenTofu**: One workflow across clouds, but write **per-cloud modules behind a common interface** — HCL is portable, provider resources are not.
+- **Networking**: Site-to-site VPN as baseline; ExpressRoute/Direct Connect (or third-party fabric like Megaport) for production; consistent IP addressing plan (non-overlapping CIDRs) designed up front.
+- **Identity federation**: Single IdP (e.g., Entra ID) federating to AWS IAM/Azure AD via OIDC/SAML; one identity plane, per-cloud authorization.
+- **Real-world trade-offs**: 2x operational burden, split skills, egress costs, lowest-common-denominator architecture, doubled security surface, and failover between clouds is rarely tested and rarely works as imagined. The theoretical benefits (leverage, best-of-breed, resilience) often don't materialize.
+- **Justified when**: M&A consolidation, data-residency/regulatory requirements, a genuinely best-of-breed service (e.g., BigQuery for analytics), or hard organizational autonomy needs. **Unnecessary when**: it's "just in case" — multi-region within one cloud delivers better resilience, cheaper, with one operational model.
+
+---
+
+# OT Infrastructure Architecture
+
+**OT1 — Purdue Model (ISA-95)**
+A reference architecture layering industrial networks by function, with decreasing connectivity and increasing real-time requirements as you descend:
+- **Level 0**: Physical process — sensors, actuators, motors, valves.
+- **Level 1**: Basic control — PLCs, RTUs directly driving the process.
+- **Level 2**: Supervisory — SCADA servers, HMIs, local historians, area control.
+- **Level 3**: Site operations — MES, plant-wide historians, batch management, asset management.
+- **Level 4/5**: Business logistics and enterprise — ERP, email, corporate IT.
+Level 3.5 is commonly designated the **IDMZ** separating Levels 0–3 from 4–5.
+
+**OT2 — IT vs OT Networks**
+IT prioritizes CIA (confidentiality first); OT prioritizes **safety and availability** — downtime is measured in lost production and potential physical harm, and uptime is measured in years. Standard IT patching fails in OT because: systems run 24/7 and can't be rebooted mid-campaign; many run legacy/unsupported OSes; vendor software is certified against specific patch levels (patching may void support or break validated control logic); and patching requires scheduled shutdown windows. Mitigation: compensating controls (segmentation, monitoring, virtual patching) plus patching during planned maintenance windows.
+
+**OT3 — Industrial DMZ (IDMZ)**
+The IDMZ (Purdue 3.5) is a buffer zone between IT and OT: all IT↔OT traffic terminates and is re-originated there via proxies/brokers — no direct end-to-end sessions. **Allowed traffic**: historian data replication (OT→IT), patch/AV file staging via controlled shares, read-only directory data, brokered application flows (OPC UA through a broker, MQTT). **Direction**: data predominantly flows OT→IT; IT→OT access only via tightly controlled, brokered, authenticated paths — never unsolicited inbound to control levels. **Why direct L4→L1 is dangerous**: control protocols (Modbus has no authentication/encryption) become reachable from the enterprise; a single compromised IT host gains direct control capability; malware can traverse laterally straight into PLCs; and there is no inspection or throttling point between a compromised corporate network and safety-relevant devices.
+
+**OT4 — OT Protocols and Purdue Levels**
+1. **Modbus TCP**: Simple master/slave register read/write; no auth or encryption. Levels 1–2 (PLC/RTU communication).
+2. **OPC UA**: Secure, platform-independent industrial interoperability (authentication, encryption, certificates; client-server + PubSub). Levels 2–4 — SCADA-to-MES and increasingly OT-to-cloud.
+3. **EtherNet/IP (CIP)**: Rockwell/ODVA protocol; CIP over TCP/UDP; real-time I/O and motion. Levels 0–2 (controllers, drives, I/O).
+4. **PROFINET**: Siemens/PI industrial Ethernet with RT/IRT classes for deterministic cycle times. Levels 0–2.
+5. **MQTT**: Lightweight publish/subscriber telemetry protocol; broker-centric, TLS-capable. Levels 3–5 and edge-to-cloud — a data transport, **not** a control protocol.
+
+**OT5 — Data Diode vs Firewall**
+A **data diode** is a hardware-enforced **unidirectional** gateway (physically one-way optical path) — data can only flow one direction, ever. A firewall is software/policy-based and bidirectional by nature. **Use a diode** when you need absolute assurance nothing flows back into OT: pushing historian data to IT/cloud, regulatory environments (nuclear), or zero-trust-in-software scenarios. **Limitations**: no TCP handshakes or acknowledgments across the diode (requires protocol-breaking/UDP-based transfer appliances), no interactive sessions or remote management through it, only push (no fetch), and application integration is more complex and slower to change than firewall rules.
+
+**OT6 — SCADA-to-Cloud Data Flow**
+Flow: **PLC (L1) → SCADA/OPC UA server (L2) → plant historian (L3) → OPC UA gateway / MQTT broker in the IDMZ → edge gateway (protocol translation, buffering, tag filtering) → cloud ingestion (IoT Core / Event Hubs) → analytics platform.**
+Security boundaries:
+- L2→L3 and L3→IDMZ firewalls with explicit rules.
+- The **IDMZ broker/gateway** is the termination point — OT never has a direct session to the cloud.
+- IDMZ→IT/cloud is **outbound-only over TLS** with mutual certificate authentication; **no inbound connectivity from the cloud**.
+- Enforce a **tag-level allowlist** (only required points), read-only semantics, and if write-back to control is ever required, put it on a separate, heavily controlled path with explicit approval workflow.
+
+**OT7 — IEC 62443 Zones and Conduits**
+A **zone** is a group of assets with a common function and equivalent security requirements, bounded and assigned a **target security level (SL-T)** from the risk assessment. A **conduit** is a communication channel connecting zones, with its own security requirements — it may be a firewall rule set, a unidirectional diode, or a dedicated link.
+Design for the described plant:
+- **Zones**: Corporate IT (L4–5) | IDMZ | Site operations (L3: SCADA, historian, MES) | Engineering workstations (separate zone — highest privilege) | Per-line control zones (L1–2: PLCs + HMIs per production line) | **SIS zone** (isolated, highest SL).
+- **Conduits**: EWS→PLC (engineering/programming protocol, restricted to jump-host-mediated access); SCADA→PLC (control protocols, per-line rules); historian→IDMZ (OPC UA/MQTT); IT→IDMZ only; **SIS: no conduit, or read-only via diode**.
+
+**OT8 — Plant Segmentation (200 PLCs, 4 Lines)**
+- **VLAN design**: Per-line control VLAN (PLCs + line HMIs), SCADA/server VLAN (L3), engineering VLAN, historian VLAN, vendor/maintenance VLAN, and a network-management VLAN for switches. Inter-VLAN traffic forced through firewalls or L3 boundaries with strict ACLs.
+- **Firewall placement**: Plant firewall at the L3/IDMZ boundary (highest-value control point first); internal firewalls between server VLAN and line VLANs allowing only required flows (e.g., EtherNet/IP TCP 44818 / UDP 2222 between specific HMI–PLC pairs).
+- **Switch architecture**: Managed industrial switches; per-line access switches uplinked to a distribution layer; disable unused ports, port security, 802.1X where feasible; SPAN ports for monitoring.
+- **Vendor remote access**: No direct vendor VPN into OT — a remote-access gateway in the IDMZ with MFA, per-session brokering, destination allowlists, session recording, and time-limited approvals.
+- **Transition without stopping production**: (1) Passive monitoring first to baseline real traffic flows; (2) segment the L3 boundary first (biggest risk reduction, lowest disruption); (3) migrate line by line during planned maintenance windows/turnarounds; (4) validate with SPAN-port captures before cutover; (5) lab-test every rule set; (6) documented rollback plan per phase.
+
+**OT9 — SIS vs BPCS**
+The **BPCS** performs normal process control; the **SIS** is an *independent* safety layer (dedicated sensors → logic solver → final elements) that drives the process to a safe state when control fails or limits are exceeded. **IEC 61511** is the functional-safety lifecycle standard for process-industry SIS: hazard and risk assessment → Safety Integrity Level (SIL) target → design, verification, and validation → operation and maintenance, with independence as a core principle. **Isolation requirement**: a shared network creates common-cause failure — malware or misconfiguration that defeats the BPCS must not also defeat the last line of defense; SIS logic solvers are often legacy and unhardened, and certification demands independence. **If ransomware reaches the SIS**: it could inhibit safe-state actuation (fail-dangerously), cause spurious trips, or encrypt logic-solver programs — worst case, the plant cannot prevent overpressure or a release, leading to explosion or loss of life. Hence: air-gap or diode-only read paths, no remote programming except a tightly controlled engineering conduit.
+
+**OT10 — PLC vs DCS vs SCADA**
+- **PLC**: Programmable controller for discrete/sequence and loop control at machine/line scale; fast scan cycles; programmed in ladder logic etc.
+- **DCS**: Integrated distributed control for **continuous processes** (refineries, chemicals) — redundant controllers, plant-wide database, integrated alarm/history/tuning, central engineering environment.
+- **SCADA**: Supervisory control over **geographically distributed** assets — master station polling RTUs/PLCs over long-distance links; emphasis on telemetry, alarming, and human supervision rather than tight local loops.
+**Use**: PLCs for machines and lines; DCS for large continuous plants; SCADA for pipelines, water, and utilities. **They coexist routinely** — a DCS or SCADA layer supervising PLCs is the norm, not the exception.
+
+**OT11 — OT Remote Access Architecture**
+- Dedicated **OT remote-access gateway/appliance** in the IDMZ — never a corporate VPN terminating inside control networks.
+- **MFA** (phishing-resistant) for every session; identity tied to a named person, never shared accounts.
+- **Session brokering**: access granted per destination (only the specific HMI/PLC needed), per session, with **time-limited tickets** and an approval workflow.
+- **Session recording** (video/keystroke) for audit and forensics; credential vaulting so vendors never see real credentials.
+- All sessions monitored; kill-switch capability.
+**Why direct RDP from corporate to an HMI is unacceptable**: no granular MFA or brokering, credential exposure to the OT network, a clean lateral-movement path from a compromised IT host, no session visibility or recording, easy malware/file transfer, and no accountability trail.
+
+**OT12 — Water Facility: Nation-State in Level 3**
+- **Detection**: Passive ICS-aware IDS (Nozomi/Claroty/Dragos class) baselining all protocols; alert on new devices, unusual PLC write/program-download commands, HMI anomalies, and out-of-pattern process behavior. Assume the adversary knows default detections.
+- **Asset inventory**: Passive-discovered, criticality-ranked, maintained continuously — you must know which PLCs drive which pumps/chemical dosing.
+- **IR steps**: Activate the ICS-specific IR plan; convene joint IT/OT/control-room team; preserve evidence passively (SPAN captures) before disrupting; **contain** — block the vendor VPN at the perimeter, disable all remote access, isolate affected L3 segments via firewall/switch-port changes; hunt for persistence (scheduled tasks, new accounts, modified PLC logic).
+- **Coordination with the control room**: Operators hold authority over process safety. Cyber proposes containment; operators assess process impact before anything is disconnected. Establish a clear, redundant communication channel (assume IT systems may be compromised).
+- **Safe operations while isolating**: Stage isolation to keep critical control loops running where safe; fall back to manual/local operation per SOPs; verify HMI readings against field devices (the HMI itself may be spoofed); never blind-isolate safety-relevant controls without operator concurrence.
+- **Operator's role**: Eyes on the physical process, execute manual safe-state procedures, validate sensor data authenticity, and make the production-vs-safe-shutdown call. Also: notify regulators and CISA/law enforcement; preserve forensics.
+
+**OT13 — HMI**
+An HMI is the operator-facing graphical window into the process: displays live values, trends, and alarms, and lets operators issue commands and change setpoints. Its role is situational awareness and safe operator interaction with the control system. An **engineering workstation** differs fundamentally: it runs the *development* software (PLC programming, tag database configuration, SCADA development), holds logic source files, and connects to controllers for programming — compromise of an EWS is far more dangerous because it enables **reprogramming** of the process, not just observation.
+
+**OT14 — Historian**
+A historian is a time-series database purpose-built for high-volume process data: tag-based storage, high-speed acquisition, lossless/lossy compression, and fast retrieval over long retention periods. It is essential for regulatory records, incident troubleshooting, process optimization, and as the feed for analytics/ML. **Plant historian (L3)**: collects directly from SCADA/DCS at one site at second/sub-second resolution, serving plant operations. **Enterprise historian (L4)**: aggregates data from multiple plant historians, retains it for years, and serves KPIs, benchmarking, and business analytics — replicated across the IDMZ, typically at coarser resolution.
+
+**OT15 — Ladder Logic**
+Ladder logic is a graphical PLC programming language (IEC 61131-3) that visually resembles relay ladder diagrams: rungs of contacts (inputs) and coils (outputs) evaluated left-to-right, top-to-bottom each scan cycle. It executes on **PLCs** (and some RTUs/DCS controllers). It remains dominant because: electricians and technicians trained on relay panels can read it immediately, the deterministic scan cycle is easy to reason about for safety, it's an entrenched standard with mature vendor tooling, the installed base and workforce skills create powerful inertia, and its visual nature aids maintenance and safety review.
+
+**OT16 — RTU vs PLC**
+An **RTU** (Remote Terminal Unit) is a telemetry-focused device for remote, often unmanned sites: monitors sensors, controls outputs, optimized for low-bandwidth/long-distance communications (serial, radio, cellular), low power consumption (battery/solar), and wide temperature ranges. A **PLC** is a general-purpose controller optimized for local, fast, closed-loop control logic. **Deploy RTUs** where assets are geographically dispersed and communication-constrained: pipelines, water distribution networks, electrical substations, oil/gas wellheads, tank farms — classic SCADA telemetry scenarios.
+
+**OT17 — Analog vs Digital I/O; 4–20mA**
+**Analog signals** carry a continuous value representing a process variable (4–20mA current loop, 0–10V) — e.g., tank level, temperature. **Digital signals** are discrete on/off states (dry contact, 24VDC) — e.g., valve open/closed, pump running. **4–20mA is preferred over 0–20mA** because of the **live zero**: 4mA represents 0% of range, so a reading of 0mA unambiguously indicates a broken wire or failed transmitter — with 0–20mA, zero signal and zero process value are indistinguishable. Current loops are also immune to voltage drop over long cable runs, resist noise better, and can power the transmitter over the same two wires (loop-powered devices).
+
+**OT18 — OT Asset Inventory**
+The foundation of OT security because you cannot protect, monitor, segment, patch, or respond to assets you don't know exist — and OT assets are long-lived, often undocumented, and frequently installed by integrators outside IT processes. **Discovery techniques**:
+- **Passive network monitoring** (preferred): Deep packet inspection of OT protocols via SPAN ports (Nozomi, Claroty, Dragos, Zeek with ICS dissectors) — zero impact, identifies devices, firmware versions, and communication patterns from traffic alone.
+- **Active scanning**: Sends probes to devices; **dangerous in OT** because legacy PLCs and embedded devices have fragile TCP stacks — documented cases exist of scans crashing or rebooting controllers, halting production.
+- **Supplementary**: Switch CAM tables/SNMP, rack audits, procurement records, manual validation by plant engineers.
+Rule of thumb: passive always; active only in controlled windows on segments proven tolerant.
+
+**OT19 — MITRE ATT&CK for ICS**
+A knowledge base of adversary **tactics and techniques specific to ICS** environments, mapped to the industrial kill chain. Five tactics with example techniques:
+1. **Initial Access** — e.g., exploiting a remote-access service or vendor VPN (the classic OT entry point).
+2. **Persistence** — **Program Download (T0843)**: reprogramming a PLC with malicious logic that survives reboots.
+3. **Discovery** — **Remote System Discovery (T0846)** / Point & Tag Identification (T0802): enumerating controllers and process tags.
+4. **Inhibit Response Function** — modifying or blocking safety/protective functions so alarms and interlocks fail.
+5. **Impair Process Control / Impact** — **Modify Setpoint (T0836)** or Loss of Control: manipulating the physical process directly.
+**Differences from Enterprise ATT&CK**: ICS-specific tactics (Inhibit Response Function, Impair Process Control) reflect *physical* consequences rather than data theft; techniques target PLCs, HMIs, and engineering software; impact is measured in safety and production, not data breach. **Using it for gap assessment**: map your telemetry and controls against the matrix — e.g., "Can we detect a program download (T0843)? Do we alert on setpoint changes outside maintenance windows (T0836)?" — then prioritize detection engineering and purple-team exercises against the uncovered techniques most relevant to your process.
+
+**OT20 — Converged IT/OT SOC**
+- **Log collection without impacting operations**: Passive sensors/SPAN ports and ICS-aware IDS appliances rather than heavy agents on control servers; syslog from firewalls and switches; SCADA/historian application logs; NetFlow; sample rather than full-packet-capture where bandwidth or CPU is a concern; collect out-of-band where possible.
+- **SIEM integration**: Ingest OT IDS alerts into the same SIEM as IT logs (Sentinel/Splunk), enriched with asset-inventory context (what is this PLC, what line does it run, who owns it).
+- **OT-specific detection rules**: PLC program downloads, new device on a control VLAN, Modbus/function-code writes from an unexpected master, HMI login anomalies, firmware changes, protocol violations, safety-system communication loss.
+- **Triage workflow**: OT alerts routed to analysts with OT context and runbooks; severity weighted by *process impact*, not just IT severity; a joint IT–OT escalation bridge with documented playbooks that explicitly involve control-room operators.
+- **Staffing**: Hybrid model — IT security analysts cross-trained on OT plus embedded OT engineers as subject-matter experts; 24/7 coverage via follow-the-sun or an on-call OT engineer escalation path.
+- **False positives**: OT is deterministic — baseline tightly, whitelist known-good activity (e.g., scheduled program downloads during maintenance windows), integrate the plant change/maintenance calendar into the SIEM, and tune rules jointly with plant engineers.
+- **Unauthorized PLC firmware-change alert**: (1) Immediately check the change calendar/vendor tickets — is this scheduled maintenance? (2) If not authorized, treat as a potential **T0843 Program Download** attack: notify the control room to assess current process state; (3) block further programming traffic at the conduit firewall; (4) preserve evidence — capture the new logic and network PCAPs before changing anything; (5) compare PLC logic against the **golden backup**; (6) do **not** power-cycle or blindly restore during production without operator assessment of process impact; (7) if confirmed malicious, isolate the affected segment per the IR plan and restore validated known-good logic; (8) post-incident, determine how the access occurred and tighten the corresponding conduit and remote-access path.

@@ -1,0 +1,896 @@
+# SC1 — Broken Deployments After Cluster Upgrade
+
+## SC1-A — Why the pods are failing
+
+**The mechanics of the conflict:**
+
+1. **Pod Security Standards (PSS)** are enforced at *admission time* via namespace labels (`pod-security.kubernetes.io/enforce=restricted`). The **Restricted** profile requires, among other things: `runAsNonRoot: true` (or `runAsUser != 0`), `seccompProfile: RuntimeDefault`, `allowPrivilegeEscalation: false`, dropped `ALL` capabilities, and restricted volume types. **Baseline** requires none of the non-root guarantees.
+2. The failing pods *pass admission* — they satisfy the policy because they carry `runAsNonRoot: true`. The failure happens later, at the **kubelet/container runtime**: `runAsNonRoot` is a *runtime guarantee*, not just an admission check. The kubelet resolves the effective container user as: explicit `securityContext.runAsUser` → container-level → pod-level → **the image's `USER` directive**. Since the new base image declares `USER root` (or leaves it unset, which defaults to UID 0) and no `runAsUser` override exists, the kubelet refuses to start the container with:
+   `Error: container has runAsNonRoot and image will run as root`
+   This surfaces as `CreateContainerConfigError` that retries with exponential backoff — which most dashboards and `kubectl` roll-ups report as CrashLoopBackOff. (If the image instead ran as a non-root UID that lacked write permissions on app paths, you'd see a *genuine* crashloop from `permission denied` at startup — same root cause family: image/manifest contract mismatch.)
+3. **What changed Baseline → Restricted:** under Baseline, the `runAsNonRoot` check was never required, so root-USER images ran happily. The upgrade flipped the namespace label to `enforce=restricted`, activating both the admission requirements and (via the manifests that were updated to comply) the kubelet's non-root verification. Only ~30% of pods fail because only those have *both* `runAsNonRoot: true` **and** an image whose effective USER is root/unset — healthy pods either set `runAsUser` explicitly or use images with a non-root `USER`.
+4. **Aggravating factor:** the base image is referenced as `:latest` with no digest pin, so the "recently rebuilt" images silently changed their USER directive underneath you — classic tag drift.
+
+## SC1-B — One-liner to find CrashLoopBackOff pods with their securityContext
+
+```bash
+kubectl get pods -A -o json | jq -c '.items[] | select(any(.status.containerStatuses[]?; .state.waiting.reason == "CrashLoopBackOff")) | {namespace: .metadata.namespace, pod: .metadata.name, securityContext: {pod: .spec.securityContext, containers: [.spec.containers[] | {name, securityContext}], initContainers: [.spec.initContainers[]? | {name, securityContext}]}}'
+```
+
+(Requires `jq`; add `--field-selector=status.phase=Running` to skip terminated pods.)
+
+## SC1-C — Remediation strategy
+
+**Immediate outage fix:**
+- Patch the Deployments to make the runtime contract explicit: `securityContext.runAsUser: 65532`, `runAsGroup: 65532`, `fsGroup: 65532` (Chainguard's nonroot UID), plus `seccompProfile: {type: RuntimeDefault}`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]` to fully satisfy Restricted.
+- Roll out with `maxUnavailable: 0, maxSurge: 1` (rolling update). Since the broken pods were serving no traffic, every fixed pod is net-new capacity; readiness gates protect the healthy replicas. Use a canary (Argo Rollouts) per namespace, prioritizing namespaces with zero healthy replicas.
+
+**Image-level fix:**
+- Rebuild images with an explicit non-root `USER 65532:65532`, correct file ownership (`COPY --chown`), and writable paths (`/tmp` or `VOLUME` for scratch).
+- **Pin the base image by digest** (`cgr.dev/chainguard/static@sha256:...`) — never `:latest`. Bump digests via automated PRs (Renovate) after scanning.
+
+**Prevention / CI gate:**
+- CI job: `docker inspect --format '{{.Config.User}}' <image>` — fail if empty, `root`, or `0`.
+- Manifest validation: `kube-score`/`polaris`/`checkov` against the Restricted profile, plus a **server-side dry-run** (`kubectl apply --dry-run=server -n <ns-with-enforce=restricted>`) in the pipeline so admission actually evaluates the manifest before merge.
+- Kyverno policy requiring `runAsUser` to be set and non-zero.
+- Process change: use PSS in **audit/warn mode** for one release cycle before flipping `enforce`, so violations surface as warnings, not outages.
+
+---
+
+# SC2 — Cross-Region Database Failover Gone Wrong
+
+## SC2-A — The stale data issue
+
+- **Async replication = lag = data loss window.** PostgreSQL streaming replication ships WAL *asynchronously*: the primary commits and reports success before the standby has received/applied the WAL. A cross-region replica over an 85ms RTT link typically lags seconds to minutes under load. When you promote the replica, it promotes **at its replay position** — every transaction committed on the old primary but not yet shipped/applied is gone. RPO at promotion = replication lag at the moment of failure.
+- **Why queries return stale data after promotion:** (a) transactions from the final lag window were lost, so the DB state is "as of" minutes ago even though *new* writes succeed; (b) any remaining read replicas now replay from the new primary and serve stale rows during catch-up; (c) application-side caches / PgBouncer session pools may hold stale snapshots or connections with stale state.
+- **How WAL shipping works:** the primary's walwriter sends WAL records to `walsender` processes; the standby's `walreceiver` writes them to disk and the startup process replays them. There is no commit acknowledgment across regions (that would be synchronous replication, which at 85ms RTT adds ~85ms+ per commit).
+- **Quantify the data loss window:**
+  - Before promotion (if still possible), on the replica: `SELECT now() - pg_last_xact_replay_timestamp() AS replay_lag;` and compare `pg_last_wal_receive_lsn()` / `pg_last_wal_replay_lsn()` against the primary's `pg_current_wal_lsn()`.
+  - CloudWatch **`ReplicaLag`** metric history for the replica around the outage window.
+  - After promotion: diff application audit tables/timestamps against the old primary's last committed LSN (from logs) to reconstruct missing transactions; reconcile with upstream systems (payment processors, queues) for the gap window.
+
+## SC2-B — Terraform operations
+
+The key insight: the promoted replica was likely *already managed* as `aws_db_instance.replica_eu_west_1`, so you can **move state addresses** rather than import from scratch. Never let Terraform see a "destroy" for the database.
+
+```bash
+# 0. Safety net
+tofu state pull > backup-$(date +%s).tfstate
+
+# 1. Drop the dead us-east-1 primary from state WITHOUT destroying anything
+tofu state rm aws_db_instance.primary_us_east_1
+# (optionally import it later under a `decommissioned` resource to destroy it cleanly)
+
+# 2. Move the promoted replica into the "primary" address — no import needed if it was managed
+tofu state mv aws_db_instance.replica_eu_west_1 aws_db_instance.primary
+# If it was NOT managed: tofu import aws_db_instance.primary myapp-db-euw1
+
+# 3. Update code: remove replication_source_identifier/replica config from the resource;
+#    replace hardcoded ARNs with references to aws_db_instance.primary.arn / .endpoint
+#    (or data sources). Use `moved` blocks for renamed addresses:
+#    moved { from = aws_db_instance.replica_eu_west_1  to = aws_db_instance.primary }
+
+# 4. Import/update dependents (Route53 record, SG rules, parameter/option groups)
+tofu import 'aws_route53_record.db_primary' Z1ABCDEF/myapp-db.example.com_A
+
+# 5. Verify the plan shows ONLY in-place changes — any "destroy/recreate" is a stop-ship
+tofu plan            # scrutinize: identifier changes force_new — do NOT rename the DB identifier
+tofu apply -target=aws_route53_record.db_primary   # scoped applies if needed
+```
+
+Critical cautions: changing `identifier` on `aws_db_instance` forces replacement — keep the Terraform identifier equal to the promoted instance's actual identifier; add `lifecycle { prevent_destroy = true }` to the DB resource; enable S3 versioning on the state bucket immediately.
+
+## SC2-C — Preventive architecture
+
+- **Connection management:** prefer **RDS Proxy** over PgBouncer for RDS failover — it is failover-aware, keeps client connections alive through writer switchover, and multiplexes at transaction level, directly eliminating the "server login retry" storm. If PgBouncer stays: transaction pooling mode, `server_check_query`, tuned `server_login_retry`, and health-checked backend rotation.
+- **DNS failover:** Route53 **failover routing policy** with health checks on the writer endpoint (and app ALBs): PRIMARY record → us-east-1, SECONDARY → eu-west-1, TTL ≤ 30s. Health checks must run from *outside* the failing region.
+- **Application resilience:** idempotent writes, retry-with-backoff on connection/serialization errors, circuit breakers, short connect timeouts, and stale-read detection (e.g., LSN/session tokens) so apps can reject data older than their last acknowledged write.
+- **RPO < 1s across regions:** standard RDS cross-region async replication cannot guarantee this. **Yes — recommend Aurora Global Database**: storage-level replication with typical lag **< 1 second**, managed **switchover** (planned, ~1 min, preserves endpoints) and **failover** (< 1 min) that repoints the *same* writer endpoint — eliminating the Terraform/DNS/connection-string scramble entirely. Caveats: higher cost, single writer, and "<1s" is typical, not contractual — for strict RPO=0 you'd need synchronous replication or app-level quorum writes, which 85ms RTT makes painful. Aurora Global DB is the right engineering trade-off here.
+
+---
+
+# SC3 — Container Image Supply Chain Compromise
+
+## SC3-A — Immediate incident response
+
+1. **Scope:** identify every pod running the image and the *exact digest* pulled:
+   `kubectl get pods -A -o json | jq -r '.items[] | select(any(.spec.containers[]; .image|contains("api-gateway:v2.4.1"))) | "\(.metadata.namespace)/\(.metadata.name) \(.status.containerStatuses[0].imageID)"'`
+2. **Contain without destroying evidence:** apply a deny-all NetworkPolicy to quarantined pods (keeps them running, cuts C2 egress); taint affected nodes; do **not** delete pods yet. Block IOC domains at the egress firewall. Rotate credentials the pods could read (service account tokens, DB secrets, API keys).
+3. **Capture volatile evidence:**
+   - Process tree: `kubectl debug -it -n <ns> pod/<pod> --image=busybox --target=api-gateway -- ps -ef` (the `--target` flag shares the target container's PID namespace); also snapshot `/proc/<pid>/cmdline`, `/proc/<pid>/environ`, `/proc/<pid>/exe` (copy the binary out).
+   - Network: from the node — `crictl inspect <cid>` to get the container PID, then `nsenter -t <PID> -n ss -tnp` and `tcpdump -i <veth> -w /tmp/capture.pcap`.
+   - Filesystem diff: on the node, `crictl inspect` for the snapshot ID, then diff/tar the containerd overlay upper dir (`/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/<id>/fs`) — this captures `/tmp/.x` and any dropped files. Alternatively `ctr -n k8s.io snapshots` tooling.
+   - Preserve: pod YAML, `imageID` digest, ECR push events (CloudTrail `PutImage`/`UploadLayer` — who/what pushed, from where), CI runner logs, Falco alert payloads.
+4. **Then** kill and replace pods, re-pull from a verified digest, and rebuild from a known-good pipeline. Keep the compromised digest in ECR (immutable, tagged `quarantined`) as evidence.
+
+## SC3-B — Digest/layer comparison script
+
+```python
+#!/usr/bin/env python3
+import base64, json, subprocess, sys, requests
+
+ACCOUNT, REGION = "123456789012", "us-east-1"
+ECR_REPO, ECR_TAG = "api-gateway", "v2.4.1"
+UP_REPO, UP_TAG = "library/node", "20-slim"
+KNOWN_GOOD = json.load(open("known-good-manifest.json"))  # manifest saved from last verified build
+LIST_MIME = "application/vnd.docker.distribution.manifest.list.v2+json"
+MANI_MIME = "application/vnd.docker.distribution.manifest.v2+json"
+
+def ecr_headers():
+    tok = subprocess.check_output(["aws", "ecr", "get-authorization-token",
+        "--region", REGION, "--query", "authorizationData[0].authorizationToken",
+        "--output", "text"]).decode().strip()
+    pw = base64.b64decode(tok).decode().split(":")[1]
+    return {"Authorization": f"Basic {base64.b64encode('AWS:'+pw.encode()).decode()}"}
+
+def dockerhub_headers():
+    tok = requests.get("https://auth.docker.io/token",
+        params={"service": "registry.docker.io",
+                "scope": f"repository:{UP_REPO}:pull"}, timeout=30).json()["token"]
+    return {"Authorization": f"Bearer {tok}"}
+
+def get_manifest(registry, repo, ref, headers):
+    r = requests.get(f"https://{registry}/v2/{repo}/manifests/{ref}",
+                     headers={**headers, "Accept": f"{LIST_MIME},{MANI_MIME}"}, timeout=30)
+    r.raise_for_status()
+    return r.headers.get("Docker-Content-Digest"), r.json()
+
+# 1. Upstream node:20-slim digest now (manifest-list AND amd64 manifest)
+dh = dockerhub_headers()
+list_digest, manifest = get_manifest("registry-1.docker.io", UP_REPO, UP_TAG, dh)
+arch_digest = None
+if manifest.get("manifests"):  # multi-arch list
+    amd64 = next(m for m in manifest["manifests"]
+                 if m["platform"]["architecture"] == "amd64" and "attestation" not in str(m.get("annotations", {})))
+    arch_digest, _ = get_manifest("registry-1.docker.io", UP_REPO, amd64["digest"], dh)
+ci_digest = [l for l in open("ci-build.log") if "node:20-slim" in l and "sha256:" in l][0].split("sha256:")[1][:12]
+print(f"CI base digest:      sha256:{ci_digest}...")
+print(f"Upstream list:       {list_digest}")
+print(f"Upstream amd64:      {arch_digest}")
+ok = ci_digest in {list_digest[7:20], arch_digest[7:20] if arch_digest else ""}
+print("BASE IMAGE MATCH:", "OK" if ok else "MISMATCH — base image changed since build!")
+
+# 2. Our image: resolve digest + list layers, flag layers not in known-good build
+ecr = ecr_headers()
+reg = f"{ACCOUNT}.dkr.ecr.{REGION}.amazonaws.com"
+digest, mani = get_manifest(reg, ECR_REPO, ECR_TAG, ecr)
+if mani.get("manifests"):
+    amd = next(m for m in mani["manifests"] if m["platform"]["architecture"] == "amd64")
+    digest, mani = get_manifest(reg, ECR_REPO, amd["digest"], ecr)
+layers = [l["digest"] for l in mani["layers"]]
+known = {l["digest"] for l in KNOWN_GOOD["layers"]}
+print(f"\n{ECR_REPO}:{ECR_TAG} digest: {digest}  ({len(layers)} layers)")
+for l in layers:
+    print(f"  {'OK  ' if l in known else 'FLAG'} {l}")
+if any(l not in known for l in layers):
+    print("\n*** UNEXPECTED LAYERS PRESENT — treat image as compromised ***")
+    sys.exit(2)
+```
+
+(Caveat: compare manifest-list digests *and* per-arch digests; attestation/provenance manifests in newer images must be excluded from the amd64 match.)
+
+## SC3-C — Hardened CI/CD pipeline
+
+- **Base image pinning:** `FROM node@sha256:<digest>` only; Renovate/Dependabot opens digest-bump PRs that must pass scanning before merge. Pull through an ECR pull-through cache with an allowlist — no direct Docker Hub access from builders.
+- **Build integrity:** ephemeral, isolated CI runners (no cached Docker daemons, no long-lived credentials — OIDC only), protected branches, required reviews on Dockerfile/workflow changes. Generate **SLSA provenance** attestations (Tekton Chains / GitHub artifact attestations).
+- **SBOM:** generate with Syft (SPDX/CycloneDX) at build time; attach as a Cosign attestation; diff SBOMs between builds to catch injected packages.
+- **Signing:** `cosign sign --keyless` (Fulcio short-lived certs, Rekor transparency log) on every pushed digest; `cosign attest` for SBOM + provenance. Sign *by digest*, never by tag.
+- **Admission enforcement:** Kyverno `verifyImages` (or the sigstore policy-controller / Connaisseur) requires a valid Cosign signature matching the digest and required attestations before any pod runs; fail-closed, with a break-glass annotation requiring security approval.
+- **Registry hygiene:** ECR immutable tags, deny unsigned pushes, quarantine-on-scan.
+- **Notary v2:** addresses the gap Cosign leaves — signatures that **travel with the image across registries** ("sign once, verify anywhere"), so a signature survives promotion from CI registry → staging → prod registry and even across vendors. It's valuable conceptually and influences implementations (e.g., Azure Notation), but the project is not production-mature; today the pragmatic stack is **Cosign + Kyverno/policy-controller + digest pinning + SBOM**, with NW2-style portability as the target model.
+
+---
+
+# SC4 — Migrating a Stateful Monolith to Kubernetes
+
+## SC4-A — Top 5 blockers
+
+1. **In-memory sessions + F5 sticky sessions.** Pods are ephemeral; any reschedule/rollout drops sessions, and sticky routing defeats Kubernetes load balancing. **Fix:** externalize sessions to Redis (Spring Session) or move to signed JWT/cookie sessions; remove stickiness entirely.
+2. **Local NFS writes (`/data/uploads`).** Multiple replicas on different nodes must share a writable filesystem; `ReadWriteOnce` volumes can't be co-attached across nodes. **Fix:** RWX PVC via NFS CSI (or EFS), or better, move uploads to object storage (S3/MinIO) with an app adapter.
+3. **On-prem Oracle 19c coupling.** Latency from K8s pods, connection storms (each pod opens its own pool), per-core licensing in elastic environments, and hardcoded JDBC URLs. **Fix:** keep Oracle external initially; service/DNS endpoints, HikariCP pools sized per pod, `minIdle` caps; plan a PostgreSQL migration as a later phase; get licensing sign-off.
+4. **IBM MQ / mainframe integration.** JMS client state, transactional/XA semantics, and connection affinity don't survive pod churn; MQ queue managers are outside the cluster. **Fix:** pods act as *clients* to existing queue managers (no MQ state in K8s), pooled JMS connections with reconnect/validate logic; consider MQ on K8s (IBM MQ Operator) or a Kafka bridge later.
+5. **JVM lifecycle & sizing.** Java 11 monolith with large heap, slow startup, and no health endpoints breaks rolling updates and scheduling. **Fix:** `MaxRAMPercentage` + container-aware JVM, requests/limits sized from GC data, liveness/readiness/startup probes, graceful shutdown (`terminationGracePeriodSeconds` > in-flight request time), and pre-stop hooks to drain F5/connections.
+
+(Honorable mention: F5 BIG-IP integration — replace with Ingress/GSLB, or use F5 CIS/Container Ingress Services as a bridge during migration.)
+
+## SC4-B — OpenTofu module for NFS-backed storage
+
+```hcl
+# modules/nfs-storage/main.tf
+variable "nfs_server"      { type = string }
+variable "nfs_export_path" { type = string }
+variable "storage"         { type = string, default = "500Gi" }
+variable "storage_class"   { type = string, default = "nfs-uploads" }
+variable "mount_options"   { type = list(string), default = ["nfsvers=4.1", "hard", "timeo=600", "rsize=1048576"] }
+
+resource "kubernetes_storage_class_v1" "nfs" {
+  metadata { name = var.storage_class }
+  storage_provisioner    = "nfs.csi.k8s.io"
+  reclaim_policy         = "Retain"
+  volume_binding_mode    = "Immediate"
+  allow_volume_expansion = true
+  mount_options          = var.mount_options
+  parameters = { server = var.nfs_server, share = var.nfs_export_path }
+}
+
+# Static PV against the pre-existing export (the NFS CSI driver can also provision dynamically)
+resource "kubernetes_persistent_volume_v1" "uploads" {
+  metadata { name = "uploads-pv" }
+  spec {
+    capacity                         = { storage = var.storage }
+    access_modes                     = ["ReadWriteMany"]
+    persistent_volume_reclaim_policy = "Retain"
+    storage_class_name               = kubernetes_storage_class_v1.nfs.metadata[0].name
+    mount_options                    = var.mount_options
+    csi {
+      driver        = "nfs.csi.k8s.io"
+      volume_handle = "${var.nfs_server}${var.nfs_export_path}"
+      volume_attributes = { server = var.nfs_server, share = var.nfs_export_path }
+    }
+  }
+}
+
+resource "kubernetes_persistent_volume_claim_v1" "uploads" {
+  metadata { name = "uploads"; namespace = "monolith" }
+  spec {
+    access_modes       = ["ReadWriteMany"]
+    storage_class_name = kubernetes_storage_class_v1.nfs.metadata[0].name
+    volume_name        = kubernetes_persistent_volume_v1.uploads.metadata[0].name
+    resources { requests = { storage = var.storage } }
+  }
+}
+```
+
+**Why ReadWriteMany:** the monolith will run as multiple replicas across *different nodes*; every replica must read and write the same upload directory simultaneously. `RWO` attaches to a single node only, which would pin all pods to one node (killing HA and rolling updates). RWX via NFS CSI lets every pod on every node mount the same export. (Prerequisite: deploy the `nfs.csi.k8s.io` driver via Helm before applying this module.)
+
+## SC4-C — Phased Strangler Fig migration
+
+- **Phase 1 — Foundation (months 1–2):** containerize the monolith *as-is* onto K8s; externalize sessions to Redis (prerequisite for everything); mount the NFS RWX volume; pods connect to Oracle and IBM MQ as external clients. F5 BIG-IP gets the K8s Ingress as a new pool member at **5% weight** (canary). *Go/no-go:* error rate ≤ baseline, p99 ≤ 2s, zero session loss, one week soak.
+- **Phase 2 — Read paths (months 2–4):** extract read-heavy modules (catalog, search, profile) behind stable APIs; shift 25% → 50% of traffic to K8s via F5 weights, then move the edge to a Kubernetes Ingress with F5 upstream. MQ consumers run in-cluster with idempotent handling; ordering preserved via per-queue single active consumer. *Go/no-go:* p99 ≤ 2s at 50%, MQ backlog ≈ 0, no duplicate message processing.
+- **Phase 3 — Write paths & cutover (months 4–6):** extract order/checkout write paths; dual-write or CDC keeps legacy and new data consistent; raise traffic to 100% on K8s; F5 retained only as edge/DMZ LB. *Go/no-go:* business KPIs (conversion, order success) flat, DB connection headroom, error budget unburned.
+- **Zero downtime & rollback:** traffic shifts are F5/Ingress weight changes (instant, reversible); sessions live in Redis shared by both sides so rollback never logs users out; the database is shared so there's no data rollback problem; feature flags gate new paths. **Rollback = set weight back to legacy + disable flags**, within minutes.
+- **MQ handling:** never move queue state during a phase; both old and new consumers use the same queue managers with competing consumers + idempotency keys until the legacy path is retired.
+
+---
+
+# SC5 — Mysterious Latency Spike in Microservices
+
+## SC5-A — Systematic debugging approach
+
+1. **Correlate time windows:** confirm the spike starts exactly at 14:00 and aligns with any scheduled jobs (CronJobs, backups, reports) — `kubectl get cronjobs -A -o wide`.
+2. **Istio/Envoy metrics** (per source→destination pair): `istio_requests_total` with `response_flags` (UF/UH/DC/UT), `envoy_cluster_upstream_rq_time` (p99), `envoy_cluster_upstream_cx_connect_time` (TCP/TLS establish — high ⇒ network/SYN backlog), `envoy_cluster_upstream_rq_pending_overflow` and `upstream_cx_pool_overflow` (circuit-breaker/pool queueing ⇒ proxy-level), `upstream_rq_retry`, active connections.
+3. **Kubernetes:** CPU *throttling* (`container_cpu_cfs_throttled_periods_total` — "CPU within limits" dashboards hide throttling), restarts, HPA events, node pressure, CoreDNS latency, conntrack.
+4. **Application:** connection-pool wait times (pgx/Hikari metrics), DB lock waits, GC pauses (.NET Gen2, Go GC).
+5. **Distributed tracing (Jaeger):** read the span tree for a slow request: `checkout client span → checkout envoy outbound → inventory envoy inbound → inventory server span → DB spans`. Gaps *between* spans = network/queueing; a long envoy span with a short app span = proxy queueing; a long server span with long DB children = the app/database. Compare many traces at 14:05 vs 10:00.
+6. **Proxy vs app discrimination:** if Envoy's `upstream_rq_time` p99 ≈ 3.5s but the inventory app's own handler histogram shows ~100ms, the time is lost in the proxy/pool/queue — look at `upstream_rq_pending_overflow` and connection pool saturation. If both show 3.5s, drill into the app's DB spans.
+
+## SC5-B — Lock diagnostics + circuit breaker
+
+```sql
+-- Who is blocking whom, with query text (PostgreSQL)
+SELECT
+  w.pid              AS waiting_pid,
+  w.usename          AS waiting_user,
+  left(w.query, 80)  AS waiting_query,
+  now() - w.query_start AS waiting_for,
+  b.pid              AS blocking_pid,
+  b.usename          AS blocking_user,
+  left(b.query, 80)  AS blocking_query,
+  b.state            AS blocking_state,
+  now() - b.xact_start  AS blocking_tx_age
+FROM pg_stat_activity w
+JOIN LATERAL unnest(pg_blocking_pids(w.pid)) AS blk(pid) ON true
+JOIN pg_stat_activity b ON b.pid = blk.pid
+WHERE w.wait_event_type = 'Lock'
+ORDER BY waiting_for DESC;
+```
+
+```go
+package inventory
+
+import (
+    "context", "encoding/json", "fmt", "net/http", "time"
+    "github.com/sony/gobreaker"
+)
+
+var cb = gobreaker.NewCircuitBreaker(gobreaker.Settings{
+    Name:        "inventory-service",
+    MaxRequests: 5,               // probes allowed in half-open
+    Interval:    10 * time.Second, // failure counter window (closed)
+    Timeout:     30 * time.Second, // open -> half-open
+    ReadyToTrip: func(c gobreaker.Counts) bool {
+        return c.Requests >= 20 && float64(c.TotalFailures)/float64(c.Requests) >= 0.5
+    },
+    OnStateChange: func(name string, from, to gobreaker.State) {
+        // emit metric + log: circuit state transitions
+    },
+})
+
+func GetStock(ctx context.Context, sku string) (Stock, error) {
+    v, err := cb.Execute(func() (any, error) {
+        c, cancel := context.WithTimeout(ctx, 500*time.Millisecond) // hard per-call budget
+        defer cancel()
+        req, _ := http.NewRequestWithContext(c, http.MethodGet, inventoryURL+"/stock/"+sku, nil)
+        resp, err := httpClient.Do(req)
+        if err != nil { return nil, err }
+        defer resp.Body.Close()
+        if resp.StatusCode >= 500 { return nil, fmt.Errorf("inventory 5xx: %d", resp.StatusCode) }
+        var s Stock
+        return s, json.NewDecoder(resp.Body).Decode(&s)
+    })
+    if err != nil { return Stock{}, err } // caller falls back to cached/estimated stock
+    return v.(Stock), nil
+}
+```
+
+## SC5-C — Architectural solution
+
+- **CQRS:** split the read path (serving stock lookups from a denormalized read model / cache) from the write/reconciliation path. Checkout reads never touch the tables the reconciliation locks.
+- **Read replica for the batch job:** run reconciliation against a streaming replica; it computes diffs and emits short, batched updates (e.g., 100 rows per transaction, `statement_timeout`, retry on lock timeout) to the primary — lock tenure drops from 30s to milliseconds.
+- **Bulkhead isolation:** separate connection pools per workload class — a small reserved pool for serving traffic, a distinct pool/DB role for batch (`ALTER ROLE batch_conn CONNECTION LIMIT 5`, `idle_in_transaction_session_timeout`, `lock_timeout`). In the app, separate pgx pools per deployment role; batch runs as a separate Deployment so its pool can't starve the API.
+- **CronJob hygiene:** move to 03:00 UTC off-peak, `concurrencyPolicy: Forbid`, `activeDeadlineSeconds`, `startingDeadlineSeconds`, and stagger across shards.
+- **Kubernetes enforcement:** give serving pods a high `PriorityClass` and the CronJob a low one (preemption protects serving); `PodDisruptionBudget` (`minAvailable`) on serving Deployments so node maintenance never evicts them for batch pods; **ResourceQuota + LimitRange** on the batch namespace capping CPU/memory and pod count; optionally taint a separate node pool for batch work (`nodeSelector`/`tolerations`) so reconciliation can never contend with serving pods for capacity.
+
+---
+
+# SC6 — Zero-Trust Network Overhaul for a Hybrid Environment
+
+## SC6-A — Identity and access layer
+
+- **SPIFFE/SPIRE as the workload identity backbone.** Deploy SPIRE servers per trust domain (one per platform: on-prem, AWS prod, AWS staging) with **federation** between them (trust-bundle exchange via federation endpoints). Agents attest workloads: K8s Workload Registrar (Project Service Account tokens) in cloud clusters; on vSphere, node attestation + workload attestation (Unix UID/binary selectors or join tokens). Every workload gets a short-lived **X.509 SVID** (`spiffe://trust-domain/...`) used for mTLS — no shared secrets anywhere.
+- **AWS integration:** IRSA maps K8s service accounts to IAM roles via the cluster OIDC provider; SPIRE can itself act as the OIDC provider for IRSA. For non-K8s on-prem workloads needing AWS access, **IAM Roles Anywhere** exchanges SPIRE-issued X.509 certificates for AWS credentials.
+- **Azure integration:** Azure **Managed Identities** for Azure-hosted resources; **workload identity federation** lets you register an external OIDC issuer — point it at SPIRE's OIDC discovery endpoint so on-prem/AWS workloads can exchange JWT-SVIDs for Azure tokens (used for Entra-integrated apps and Graph API).
+- **On-prem PKI:** SPIRE issues and rotates short-lived certs; integrate with existing CA hierarchy (or Vault/cert-manager) for anything SPIRE shouldn't sign directly.
+- **Federation in practice:** an AWS workload presents its X.509-SVID in mTLS to an on-prem service; the on-prem SPIRE/agent validates the *federated* AWS trust bundle and the SPIFFE ID against authorization policy (e.g., "spiffe://aws-prod/checkout may call spiffe://onprem/claims-api"). Human access: Entra ID SSO federated to AWS IAM Identity Center and on-prem PAM — shared service accounts are eliminated; every human action maps to a person via short-lived credentials.
+
+## SC6-B — OpenTofu networking foundation
+
+```hcl
+variable "region"            { type = string, default = "us-east-1" }
+variable "onprem_vpn_ip"     { type = string }
+variable "onprem_bgp_asn"    { type = number, default = 65000 }
+variable "vpc_cidr"          { type = string, default = "10.10.0.0/16" }
+variable "private_subnet_cidrs" { type = list(string) }
+
+variable "private_link_services" {
+  type = list(object({ name = string, type = optional(string, "Interface") }))
+  default = [
+    { name = "com.amazonaws.us-east-1.ecr.api",        type = "Interface" },
+    { name = "com.amazonaws.us-east-1.ecr.dkr",        type = "Interface" },
+    { name = "com.amazonaws.us-east-1.secretsmanager", type = "Interface" },
+    { name = "com.amazonaws.us-east-1.sts",            type = "Interface" },
+    { name = "com.amazonaws.us-east-1.logs",           type = "Interface" },
+    { name = "com.amazonaws.us-east-1.s3",             type = "Gateway" },
+  ]
+}
+
+resource "aws_vpc" "main" {
+  cidr_block           = var.vpc_cidr
+  enable_dns_support   = true
+  enable_dns_hostnames = true
+  # No internet gateway — no public subnets, by design
+}
+
+resource "aws_subnet" "private" {
+  for_each          = { for i, c in var.private_subnet_cidrs : tostring(i) => c }
+  vpc_id            = aws_vpc.main.id
+  cidr_block        = each.value
+  availability_zone = data.aws_availability_zones.available.names[tonumber(each.key)]
+}
+
+# Default-deny security groups: NO ingress rules at all; egress only to endpoint prefix lists
+resource "aws_security_group" "endpoints" {
+  vpc_id = aws_vpc.main.id
+  egress {
+    from_port       = 443
+    to_port         = 443
+    protocol        = "tcp"
+    prefix_list_ids = [for ep in aws_vpc_endpoint.this : ep.prefix_list_id if ep.prefix_list_id != null]
+  }
+  # ingress: intentionally absent → default deny
+}
+resource "aws_security_group" "workloads" {
+  vpc_id = aws_vpc.main.id
+  # zero rules; all allowed flows are added explicitly as SG-to-SG references per service
+}
+
+resource "aws_vpc_endpoint" "this" {
+  for_each            = { for s in var.private_link_services : s.name => s }
+  vpc_id              = aws_vpc.main.id
+  service_name        = each.key
+  vpc_endpoint_type   = each.value.type
+  subnet_ids          = each.value.type == "Interface" ? [for s in aws_subnet.private : s.id] : null
+  route_table_ids     = each.value.type == "Gateway" ? [aws_route_table.private.id] : null
+  security_group_ids  = each.value.type == "Interface" ? [aws_security_group.endpoints.id] : null
+  private_dns_enabled = each.value.type == "Interface"
+}
+
+resource "aws_route_table" "private" {
+  vpc_id = aws_vpc.main.id
+}
+
+# Transit Gateway + VPN to on-prem
+resource "aws_ec2_transit_gateway" "main" { description = "zero-trust-core" }
+resource "aws_ec2_transit_gateway_vpc_attachment" "main" {
+  transit_gateway_id = aws_ec2_transit_gateway.main.id
+  vpc_id             = aws_vpc.main.id
+  subnet_ids         = [for s in aws_subnet.private : s.id]
+}
+resource "aws_customer_gateway" "onprem" {
+  bgp_asn    = var.onprem_bgp_asn
+  ip_address = var.onprem_vpn_ip
+  type       = "ipsec.1"
+}
+resource "aws_vpn_connection" "onprem" {
+  customer_gateway_id = aws_customer_gateway.onprem.id
+  transit_gateway_id  = aws_ec2_transit_gateway.main.id
+  type                = "ipsec.1"
+  static_routes_only  = false   # BGP for dynamic routing/failover
+}
+```
+
+Note: RDS instances live *inside* the VPC (no PrivateLink needed for the DB itself); the `rds`/`ecr`/`sts` endpoints cover control-plane and image pulls so no traffic ever needs internet egress.
+
+## SC6-C — Connectivity options
+
+| | **Direct Connect** | **2nd VPN tunnel + ECMP** | **Tailscale/Netbird mesh** |
+|---|---|---|---|
+| Bandwidth | 1/10/100 Gbps dedicated, consistent latency/jitter | ~1.25 Gbps per tunnel; ECMP aggregates across tunnels on TGW | Peer-to-peer WireGuard up to line rate; slow via relays (DERP) |
+| Encryption | L2 MACsec optional; IPsec over DX (Transit VIF) for crypto compliance | Always IPsec | Always WireGuard (modern, strong) |
+| Cost | High: port hours + cross-connects + data out; 1 Gbps DX ≈ $0.3–0.5k+/mo plus transfer | Low: ~$0.05/hr per connection + transfer | Per-node/user licensing; cheap at small scale |
+| Failover | Needs second DX or VPN backup (recommend both) | BGP-driven, automatic, good | Mesh reroutes natively; control-plane dependency |
+| Zero-trust fit | Neutral transport — identity still via SPIFFE; no implicit trust added | Same | **Best conceptual fit**: identity-based ACLs, device posture, per-flow authorization |
+| Routing changes | Transit VIF → TGW, BGP ASN design, replace VPN routes, prefix filtering | Enable ECMP on TGW VPN attachments, symmetric BGP local-pref | Subnet routers advertise on-prem prefixes; no BGP; adjust egress ACLs to identity-based rules |
+
+**Recommendation:** Direct Connect (with VPN as backup path) for bulk site-to-cloud traffic — it's a transport upgrade, and zero-trust is enforced by the SPIFFE/mTLS and SG layers above it. Use a mesh overlay (Tailscale/Netbird) for human/admin and bastion-less access, which is where identity-based networking shines. ECMP VPN is the budget stopgap but adds IPsec overhead and jitter for latency-sensitive replication.
+
+---
+
+# SC7 — CI/CD Pipeline Causing Production Drift
+
+## SC7-A — How the drift happened and why it's dangerous
+
+1. **Manual `tofu apply` from laptops:** engineers bypassed review and the pipeline; changes exist only in their heads/terminals. With **no state locking**, two concurrent applies both read the same state, plan independently, and write the full state file on completion — **last writer wins**. Resources created by the "loser" are absent from the winner's state → orphaned, unmanaged, still billing. Worse: S3 last-writer-wins on the whole state file can **corrupt or truncate it**, and with **no versioning** there is no recovery. A plan computed against stale state can include destroying a resource another engineer just created (e.g., a database → real data loss), or removing SG rules → outage.
+2. **Helm values divergence:** out-of-band `helm upgrade --set` or hand-edited values made staging/prod differ from Git. Git is no longer source of truth; the next pipeline deploy silently *reverts* hotfixes (outage) or applies stale values; nobody can diff prod vs dev anymore.
+3. **`kubectl edit` ConfigMaps:** direct mutation outside Git with no audit trail. Pods may pick up config that Git doesn't know about; a future GitOps sync either reverts a critical hotfix (outage) or, if sync is off, cements the drift. New pods and old pods can run with different effective config.
+
+## SC7-B — GitLab CI pipeline
+
+```yaml
+stages: [validate, plan, apply]
+
+default:
+  image: opentofu/opentofu:1.8
+  before_script:
+    - cd "$TF_DIR"
+    - tofu init -input=false
+        -backend-config="bucket=$TF_STATE_BUCKET"
+        -backend-config="key=$CI_PROJECT_PATH/$TF_ENV.tfstate"
+        -backend-config="dynamodb_table=$TF_LOCK_TABLE"     # state locking
+        -backend-config="region=$AWS_REGION"
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+fmt:
+  stage: validate
+  script: tofu fmt -check -recursive
+
+validate:
+  stage: validate
+  script: tofu validate
+
+plan:
+  stage: plan
+  artifacts:
+    paths: [plan.tfplan]
+    reports: { terraform: plan.json }   # native MR widget integration
+    expire_in: 1 day
+  script:
+    - tofu plan -input=false -out=plan.tfplan
+    - tofu show -json plan.tfplan > plan.json
+    - tofu show -no-color plan.tfplan > plan.txt
+    - |
+      curl -s --header "PRIVATE-TOKEN: $GITLAB_API_TOKEN" \
+        --data-urlencode "body@plan.txt" \
+        "$CI_API_V4_URL/projects/$CI_PROJECT_ID/merge_requests/$CI_MERGE_REQUEST_IID/notes" || true
+
+apply:dev:
+  stage: apply
+  environment: name: dev
+  rules: [{ if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH }]
+  script: tofu apply -input=false plan.tfplan
+
+apply:staging:
+  stage: apply
+  environment: name: staging
+  rules: [{ if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH }]
+  script: tofu apply -input=false plan.tfplan
+
+apply:production:
+  stage: apply
+  environment:
+    name: production
+    deployment_tier: production
+  resource_group: production-tofu        # serializes runs — no concurrent applies, ever
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual                        # explicit human approval gate
+      allow_failure: false
+  script: tofu apply -input=false plan.tfplan
+```
+
+Supporting controls: `main` is a **protected branch** (no direct pushes); the production **environment is protected** with approved deployers only; AWS credentials come from **GitLab OIDC** (no static keys); the backend uses DynamoDB locking (OpenTofu ≥1.7 can alternatively use S3 `use_lockfile`); plan artifacts are passed to apply so **what was approved is what is applied**.
+
+## SC7-C — Drift detection and reconciliation
+
+- **Scheduled drift detection:** GitLab scheduled pipeline (hourly) running `tofu plan -detailed-exitcode` per environment — exit code `2` = drift. On drift: open an issue + Slack alert with the plan diff; optionally auto-open a reconciliation MR. Never auto-apply drift fixes to production without review.
+- **Blocking `kubectl edit`:** you can't intercept the verb, so remove the capability — **RBAC**: humans get `view`/`get,list,watch` only on production ConfigMaps/Secrets; only the GitOps/CI service account holds `update/patch/delete`. Back it with a **Kyverno/OPA policy** rejecting any ConfigMap lacking `app.kubernetes.io/managed-by: helm` (or ArgoCD tracking annotation), so hand-created/edited config can't exist even for privileged roles.
+- **Helm values structure:** a shared `values.common.yaml` plus per-env overlays composed in **Helmfile** (`values: [common.yaml, production.yaml]`) or **Kustomize** (`bases` + `patchesStrategicMerge`). All deltas visible in Git; CI runs `helm diff` and posts it on MRs. Long-term: adopt ArgoCD with `selfHeal: true` and `prune: true` so the cluster is continuously forced back to Git.
+- **RBAC enforcement:** Kubernetes — ClusterRoleBinding of humans to `view` in prod namespaces; RoleBinding of the pipeline SA to an apply-capable Role. AWS — CI assumes a deploy role via OIDC federation; humans get read-only (`ViewOnlyAccess`/`SecurityAudit`) on prod accounts via SCP, with a time-boxed, approval-gated break-glass role.
+
+---
+
+# SC8 — Observability Stack Scaling Failure
+
+## SC8-A — Diagnosis of the four symptoms
+
+1. **Prometheus OOM every 4h (64GB):** 8.2M active series is 2–4× beyond a comfortable single-Prometheus limit (~2–3M with headroom). Head-block memory ≈ series × per-series overhead (1.5–3KB) → 15–25GB baseline, plus query buffers; the 4-hour cadence matches the 2h TSDB head-block cycle plus heavy range queries compounding. **High cardinality** = many unique label-value combinations creating unique series. Confirm: `prometheus_tsdb_head_series`, `prometheus_tsdb_head_created_series_total` vs `..._removed_series_total` (churn), `process_resident_memory_bytes`, `prometheus_engine_query_duration_seconds` p99. Find offenders: `/api/v1/status/tsdb` (`seriesCountByMetricName`, `labelValueCountByLabelName`) or `count by (__name__)({__name__=~".+"})`.
+2. **Loki dropping 15%:** classic ingester overload / rate-limit rejection. Check `loki_distributor_dropped_lines_total` (per tenant/reason), 429 responses, `loki_ingester_memory_streams` (stream cardinality explosion), flush queue backlog (`loki_ingester_flush_queues_length`), WAL replay after restarts. Root cause: monolithic/single-pair deployment can't absorb peak write throughput; per-tenant ingestion limits tripping.
+3. **Tempo timeouts >2h:** traces older than the local block window aren't served from fast local storage; without an object-store backend and distributed queriers, historical searches scan slowly or time out. Check `tempo_query_frontend` latency histograms and where blocks live (local vs backend). Root cause: architecture (local/no backend) not hardware.
+4. **Thanos compactor 3 days behind:** the compactor is a singleton with vertical limits; 14TB and 500GB/week with 8.2M series produces a huge number of blocks needing vertical compaction; input rate > compaction throughput. Confirm: `thanos_compact_group_compactions_runs_total`/failures, block count and compaction levels via `thanos tools bucket inspect`, compactor CPU throttling/memory.
+
+## SC8-B — Cardinality report script
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+PROM="${1:-http://localhost:9090}"
+echo "*Prometheus Cardinality Report* — $(date -u '+%Y-%m-%d %H:%M UTC') — \`${PROM}\`"
+
+total=$(curl -sf "$PROM/api/v1/label/__name__/values" | jq '.data | length')
+echo "Unique metric names: *${total}*"
+echo "Active series: $(curl -sf "$PROM/api/v1/query" --data-urlencode 'query=prometheus_tsdb_head_series' | jq -r '.data.result[0].value[1]')"
+
+# Top 20 metrics by series count — cheap source: TSDB stats endpoint
+curl -sf "$PROM/api/v1/status/tsdb" | jq -r '.data.seriesCountByMetricName[:20][] | "\(.value)\t\(.name)"' > /tmp/top20.tsv
+printf "\n%-55s %12s\n" "METRIC" "SERIES"
+while IFS=$'\t' read -r c n; do printf "%-55s %12s\n" "$n" "$c"; done < /tmp/top20.tsv
+
+# For the top metric: which label has the most unique values
+top=$(head -1 /tmp/top20.tsv | cut -f2)
+echo -e "\nLabel cardinality for \`${top}\`:"
+: > /tmp/labels.tsv
+for l in $(curl -sf "$PROM/api/v1/labels" | jq -r '.data[]'); do
+  v=$(curl -sf --get "$PROM/api/v1/query" \
+      --data-urlencode "query=count(count by (${l}) ({__name__=\"${top}\"}))" \
+      | jq -r '.data.result[0].value[1] // 0')
+  echo -e "${v}\t${l}" >> /tmp/labels.tsv
+done
+sort -rn /tmp/labels.tsv | head -10 | awk 'BEGIN{printf "%-25s %15s\n","LABEL","UNIQUE VALUES"}{printf "%-25s %15s\n",$2,$1}'
+echo "_Tip: paste /tmp/top20.tsv into a thread; relabel/drop the worst offenders._"
+```
+
+## SC8-C — Redesigned architecture
+
+- **Metrics:** replace single Prometheus with **Mimir** (or **VictoriaMetrics cluster**: vmagent/vminsert/vmselect/vmstorage). Both shard ingesters horizontally, store blocks in S3, provide a global query view, and comfortably handle 50M+ series. Keep Prometheus as a per-cluster *agent* (remote_write) if desired. Thanos compactor pain disappears — compaction is distributed and managed.
+- **Loki:** microservices / simple-scalable mode with separated **read** (queriers, query-frontend) and **write** (distributors, ingesters) paths, autoscaled independently; S3 backend; per-tenant ingestion rate and stream limits; structured metadata to reduce stream cardinality.
+- **Tempo:** move to **S3-backed** storage with the parquet block format, dedicated queriers and search-enabled ingesters; multitenancy per team; trace-to-metrics/logs correlation via exemplars.
+- **Governance:** one tenant per team (`X-Scope-OrgID`); per-tenant overrides for `ingestion_rate`, `max_series`, `max_global_series`, `max_streams`; **relabel/drop rules** enforced via Git-reviewed agent configs (drop `pod_name`-hash style labels, `request_id`, unbounded IDs); **recording rules** for dashboards so panels query pre-aggregated series instead of raw high-cardinality data; alert when a tenant hits 80% of quota.
+- **Chargeback:** expose per-tenant usage — Mimir/GEM usage metrics (ingested samples, stored bytes), `loki_distributor_bytes_received_total` per tenant, Tempo spans received — scrape into a `telemetry-billing` dashboard, price per ingested GB/day + stored GB-month, and publish monthly showback that becomes hard chargeback; over-quota teams get throttled by the limits above, making cost visible *and* enforceable.
+
+---
+
+# SC9 — Securing a Public-Facing API After a Breach
+
+## SC9-A — Vulnerabilities, principles, blast radius, fixes
+
+1. **BOLA — OWASP API1:2023.** Violated principle: object-level authorization (deny-by-default per-object access control). Blast radius: total cross-tenant data exfiltration — as demonstrated, 100k records in 10 minutes; PII/regulatory (GDPR/CCPA) exposure, identity fraud, class-action territory. Fix: scope every object fetch through the caller's identity (below).
+2. **Excessive data exposure / Broken Object Property Level Authorization — API3:2023.** Returning full DB models leaks internal fields (`internal_notes`, `created_by_employee_id`) — aids reconnaissance and insider abuse. Fix: explicit serializers (never `fields = '__all__'`), role-based field serialization, DTOs.
+3. **Unrestricted Resource Consumption — API4:2023.** No rate limiting enabled bulk extraction. Fix: WAF rate rule (Part B), DRF throttles (`UserRateThrottle`, `AnonRateThrottle`), pagination caps, and gateway-level quotas.
+4. **Sensitive data in URLs (API keys in query string).** URLs are logged everywhere — ALB access logs, CloudWatch, browser history, referrers, proxies. All keys are effectively compromised. Fix: move to `Authorization`/`X-API-Key` headers, rotate every key now, block query-string keys at the WAF, scrub/mask logs.
+
+```python
+from django.shortcuts import get_object_or_404
+from rest_framework import viewsets, permissions, serializers
+
+class IsOwner(permissions.BasePermission):
+    def has_object_permission(self, request, view, obj):
+        return obj.owner_id == request.user.id
+
+class RecordSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Record
+        fields = ["id", "title", "status", "created_at"]   # explicit allowlist — no internal fields
+
+class RecordViewSet(viewsets.ModelViewSet):
+    serializer_class = RecordSerializer
+    permission_classes = [permissions.IsAuthenticated, IsOwner]
+
+    def get_queryset(self):
+        # Object-level scoping at the queryset level: a foreign ID 404s, never 200s
+        return Record.objects.filter(owner=self.request.user)
+
+    def get_object(self):
+        obj = get_object_or_404(self.get_queryset(), pk=self.kwargs["pk"])
+        self.check_object_permissions(self.request, obj)   # defense in depth
+        return obj
+```
+
+## SC9-B — WAFv2 web ACL (OpenTofu)
+
+```hcl
+variable "allowed_countries" {
+  type    = list(string)
+  default = ["US", "CA", "GB", "DE"]
+}
+variable "alb_arn" { type = string }
+
+resource "aws_wafv2_web_acl" "api" {
+  name  = "api-prod-waf"
+  scope = "REGIONAL"
+  default_action { allow {} }
+
+  visibility_config {
+    cloudwatch_metrics_enabled = true
+    metric_name                = "api-prod-waf"
+    sampled_requests_enabled   = true
+  }
+
+  # 1. Rate limit: 100 requests per IP per 5-minute window (300s default window)
+  rule {
+    name     = "RateLimitByIP"
+    priority = 1
+    action { block {} }
+    statement {
+      rate_based_statement {
+        limit              = 100
+        aggregate_key_type = "IP"
+      }
+    }
+    visibility_config { cloudwatch_metrics_enabled = true; metric_name = "RateLimitByIP"; sampled_requests_enabled = true }
+  }
+
+  # 2. Block API keys in the query string
+  rule {
+    name     = "BlockApiKeyInQuery"
+    priority = 2
+    action { block {} }
+    statement {
+      or_statement {
+        statement {
+          byte_match_statement {
+            field_to_match { query_string {} }
+            positional_constraint = "CONTAINS"
+            search_string         = "api_key"
+            text_transformation { priority = 0; type = "URL_DECODE" }
+          }
+        }
+        statement {
+          byte_match_statement {
+            field_to_match { query_string {} }
+            positional_constraint = "CONTAINS"
+            search_string         = "apikey"
+            text_transformation { priority = 0; type = "LOWERCASE" }
+          }
+        }
+        statement {
+          regex_match_statement {
+            regex_string = "(?i)(api[_-]?key|access[_-]?token)="
+            field_to_match { query_string {} }
+            text_transformation { priority = 0; type = "URL_DECODE" }
+          }
+        }
+      }
+    }
+    visibility_config { cloudwatch_metrics_enabled = true; metric_name = "BlockApiKeyInQuery"; sampled_requests_enabled = true }
+  }
+
+  # 3. AWS Managed Rules — common exploits (SQLi, XSS)
+  rule {
+    name     = "AWSManagedRulesCommonRuleSet"
+    priority = 3
+    override_action { none {} }
+    statement {
+      managed_rule_group_statement {
+        vendor_name = "AWS"
+        name        = "AWSManagedRulesCommonRuleSet"
+      }
+    }
+    visibility_config { cloudwatch_metrics_enabled = true; metric_name = "CommonRuleSet"; sampled_requests_enabled = true }
+  }
+
+  # 4. Geo-block: allow only business countries
+  rule {
+    name     = "GeoAllowList"
+    priority = 4
+    action { block {} }
+    statement {
+      not_statement {
+        statement {
+          geo_match_statement { country_codes = var.allowed_countries }
+        }
+      }
+    }
+    visibility_config { cloudwatch_metrics_enabled = true; metric_name = "GeoAllowList"; sampled_requests_enabled = true }
+  }
+}
+
+resource "aws_wafv2_web_acl_association" "alb" {
+  resource_arn = var.alb_arn
+  web_acl_id   = aws_wafv2_web_acl.api.arn
+}
+```
+
+## SC9-C — Defense-in-depth architecture
+
+- **Keys → headers, rotate everything:** treat all existing keys as compromised; issue new credentials delivered out-of-band; accept header-based keys only after a WAF-enforced transition (count → block on query-string keys); enable log scrubbing/masking for any residual secrets in CloudWatch.
+- **OAuth2 + short-lived JWTs:** client-credentials flow for machine consumers, authorization-code + PKCE for user-facing apps; 15-minute access tokens with refresh tokens; JWKS-based validation at the edge; scopes map to API permissions (replaces coarse API keys).
+- **API gateway (AWS API Gateway or Kong) in front of the ALB:** centralized JWT validation, per-consumer usage plans/throttling, request schema validation, request transformation (strip internal headers), bot control, and a single place for auth policy — the ALB/WAF then handles L7 attacks and rate floors.
+- **Auditing:** enable **CloudTrail data events** (S3 object-level, Lambda invokes) plus ALB access logs → dedicated audit account/S3 bucket with Object Lock; Macie/GuardDuty for PII and anomaly detection; alert on bulk-read patterns (the exact exfiltration signature from the pentest).
+- **Field-level encryption for PII:** envelope encryption via KMS — application-level encryption of sensitive columns (AWS Encryption SDK / pgcrypto), distinct KMS keys per data class, HMAC/tokenized index columns for lookups, automatic annual key rotation, and IAM restricted so only the app role can decrypt.
+- **Migration without breaking consumers:** run dual auth (header keys + OAuth2) during a published window; per-consumer cutover dates tracked in a dashboard of key usage; WAF rule moves count → block per consumer as they migrate; hard sunset date with 30/14/7-day notices; legacy keys get progressively stricter rate limits to force migration.
+
+---
+
+# SC10 — Multi-Cluster Disaster Recovery Platform
+
+## SC10-A — Multi-cluster architecture
+
+**Option 1 — Active-passive + Velero:** RPO = backup frequency. Velero/CSI snapshots of 200TB every 15 minutes is infeasible (even incremental PV snapshots at that cadence across 200TB would overwhelm storage), and RTO = restore time: 200TB over 10Gbps ≈ 1.25 GB/s line rate → **~44 hours minimum** at full wire speed, realistically 2–3 days. **Fails both RPO (15 min) and RTO (1h) for data volumes.** Velero remains valuable for *cluster state* (RBAC, CRDs, namespaces) with RTO ~30–60 min — acceptable as a complement, not the primary mechanism.
+
+**Option 2 — Active-active with mesh (Istio multi-cluster east-west gateways or Cilium ClusterMesh):** both sites run full stacks; state is continuously replicated at the *application/data* layer, so RPO ≈ seconds (≪ 15 min) and RTO = detection + DNS/GSLB cutover (minutes, well under 1h). 12ms RTT is low enough for cross-site quorum and replication. **This is the design that meets the mandate.**
+
+**Replication strategy per component:**
+- **PostgreSQL 16 + Patroni:** one cluster spanning sites; Dallas async streaming replica (lag typically < 1s over 12ms → RPO seconds). With RPO 15 min, async is sufficient and safest for performance; optionally `synchronous_mode` for zero-data-loss (adds ~12ms/commit). DCS (etcd) must survive site loss: **2 Chicago + 2 Dallas + 1 cloud witness** so either site retains quorum.
+- **Redis Sentinel:** Dallas replicas + Sentinel quorum spanning sites (5 Sentinels: 3+2 or with a tiebreaker); async replication, RPO seconds.
+- **RabbitMQ:** **quorum queues** with replicas in both sites (12ms is fine for Raft); majority side stays available during partition → effectively RPO ~0 for acknowledged messages; federation/shovel for cross-cluster topology and fan-out.
+- **MinIO (200TB):** MinIO **site replication** (async, active-passive or active-active). Initial seed: 200TB at ~60–70% of 1.25 GB/s ≈ **2.5–3 days** one-time (or seeded via shipped media); ongoing deltas replicate in minutes → RPO minutes, within the 15-minute mandate if change rate is bounded.
+- **Kubernetes workloads:** GitOps (ArgoCD app-of-apps) deploys identical manifests to both clusters; stateless pods need no replication; stateful apps rely on the data-layer replication above, not storage-level volume copying.
+
+## SC10-B — Ansible playbook: Patroni streaming replication
+
+```yaml
+---
+- name: etcd DCS (2x Chicago, 2x Dallas, 1x witness)
+  hosts: etcd
+  become: true
+  tasks:
+    - ansible.builtin.package: { name: etcd-server, state: present }
+    - ansible.builtin.template:
+        src: etcd.conf.yml.j2
+        dest: /etc/etcd/etcd.conf.yml
+      notify: Restart etcd
+    - ansible.builtin.systemd: { name: etcd, enabled: true, state: started }
+  handlers:
+    - name: Restart etcd
+      ansible.builtin.systemd: { name: etcd, state: restarted, daemon_reload: true }
+
+- name: PostgreSQL 16 + Patroni (Chicago primary -> Dallas standby)
+  hosts: postgres
+  become: true
+  vars:
+    pg_version: "16"
+    patroni_scope: "ins-prod"
+    dcs_hosts:
+      - "10.10.1.11:2379"
+      - "10.10.1.12:2379"
+      - "10.20.1.11:2379"
+      - "10.20.1.12:2379"
+      - "10.30.1.11:2379"
+  tasks:
+    - name: Install PostgreSQL, Patroni and dependencies
+      ansible.builtin.package:
+        name:
+          - "postgresql-{{ pg_version }}"
+          - "postgresql-client-{{ pg_version }}"
+          - patroni
+          - python3-psycopg2
+          - etcd-client
+        state: present
+
+    - name: Deploy patroni.yml
+      ansible.builtin.template:
+        src: patroni.yml.j2
+        dest: /etc/patroni/patroni.yml
+        owner: postgres
+        mode: "0640"
+      notify: Restart Patroni
+
+    - name: Deploy systemd unit
+      ansible.builtin.template:
+        src: patroni.service.j2
+        dest: /etc/systemd/system/patroni.service
+      notify: Restart Patroni
+
+    - name: Enable and start Patroni
+      ansible.builtin.systemd:
+        name: patroni
+        enabled: true
+        state: started
+        daemon_reload: true
+
+  handlers:
+    - name: Restart Patroni
+      ansible.builtin.systemd:
+        name: patroni
+        state: restarted
+        daemon_reload: true
+```
+
+`templates/patroni.yml.j2`:
+
+```yaml
+scope: {{ patroni_scope }}
+namespace: /pg
+name: {{ inventory_hostname }}
+
+restapi:
+  listen: 0.0.0.0:8008
+  connect_address: {{ ansible_host }}:8008
+
+etcd3:
+  hosts: {{ dcs_hosts | join(',') }}
+
+bootstrap:
+  dcs:
+    ttl: 30
+    loop_wait: 10
+    retry_timeout: 15
+    maximum_lag_on_failover: 1048576
+    synchronous_mode: true          # Patroni manages synchronous_standby_names dynamically
+    synchronous_mode_strict: true   # pause writes rather than commit unsynchronously
+    postgresql:
+      use_pg_rewind: true
+      parameters:
+        wal_level: replica
+        max_wal_senders: 10
+        max_replication_slots: 10   # Patroni auto-manages physical replication slots
+        hot_standby: "on"
+        wal_log_hints: "on"         # required for pg_rewind
+      pg_hba:
+        - host replication replicator 10.10.0.0/16 scram-sha-256
+        - host replication replicator 10.20.0.0/16 scram-sha-256
+        - host all all 0.0.0.0/0 scram-sha-256
+  initdb:
+    - encoding: UTF8
+    - data-checksums
+
+postgresql:
+  listen: 0.0.0.0:5432
+  connect_address: {{ ansible_host }}:5432
+  data_dir: /var/lib/postgresql/{{ pg_version }}/main
+  bin_dir: /usr/lib/postgresql/{{ pg_version }}/bin
+  authentication:
+    superuser:   { username: postgres,   password: "{{ patroni_superuser_pass }}" }
+    replication: { username: replicator, password: "{{ patroni_repl_pass }}" }
+  parameters:
+    unix_socket_directories: /var/run/postgresql
+```
+
+Note: with `synchronous_mode: true`, Patroni sets `synchronous_standby_names` itself (nominating a healthy sync standby) — hardcoding it statically would break failover; `synchronous_mode_strict` enforces the zero-data-loss guarantee by blocking commits when no sync standby is available.
+
+## SC10-C — Automated failover orchestration
+
+**Failure detection (what monitors what):** independent observers *outside* Chicago (Dallas + a third cloud vantage point) probe: Chicago K8s API reachability, app VIP health endpoints, and DB writability (`SELECT 1` + a write probe against the writer endpoint). **"Site down"** = all site probes fail from ≥2 of 3 vantage points for 60–90 consecutive seconds (flap damping). A single service failing = app incident, not site failover. Manual override/break-glass always available to veto automation.
+
+**Failover sequence (order matters):**
+1. **Declare site down** (quorum of observers, debounce elapsed).
+2. **Fence Chicago** — ensure the old site cannot accept writes when it returns (this is the split-brain defense; see below).
+3. **Patroni promotion:** with etcd quorum retained (2 Dallas + 1 witness = 3/5), Patroni promotes the Dallas standby automatically; `synchronous_mode` guarantees the promoted replica had the latest acked commit.
+4. **Redis Sentinel** fails over to the Dallas replica (its quorum spans sites by design).
+5. **RabbitMQ:** quorum queues with Dallas majority continue serving; if Chicago held majority, queues re-elect on the Dallas side once nodes rejoin or are force-reset; federation/shovel direction flips.
+6. **MinIO:** Dallas (already replicating) is promoted to primary; site replication catch-up resumes when Chicago returns.
+7. **DNS/GSLB:** health-checked GSLB (Route53 failover records or NetScaler GSLB, TTL 30–60s) repoints all service endpoints to Dallas — this is what routes users, and it happens *after* data services are writable.
+8. **OpenTofu state:** by design, **runtime roles (who is primary) are not encoded in Terraform state** — Patroni/Sentinel/GSLB own that. Terraform describes symmetric infrastructure at both sites, so no state change is required. If any state-affecting change is unavoidable, it goes through the pipeline: automated PR → plan → approval → apply (never a manual `state push`).
+
+**Split-brain handling:** quorum-based DCS (etcd 2+2+1) means only one side can coordinate Patroni; `synchronous_mode_strict` prevents the old primary from committing unsafely; on rejoin, the old primary is **fenced and rewound** (`pg_rewind`, Patroni-managed) and rejoins as a replica — it can never serve writes with divergent history. RabbitMQ quorum queues: the majority side is authoritative; minority nodes reset. MinIO replication conflicts resolve newest-wins with versioning; critical buckets can be set to replication-protected.
+
+**Failback to Chicago:**
+1. Repair Chicago; rejoin as a *replica* (pg_rewind/reseed from Dallas; MinIO re-syncs deltas).
+2. Verify replication caught up and error budgets are clean; schedule a maintenance window.
+3. Planned **Patroni switchover** back to Chicago (`patronictl switchover`) — controlled, zero-data-loss; reverse Redis/RabbitMQ roles.
+4. Shift GSLB weights gradually (10% → 50% → 100%) with SLO monitoring between steps; keep Dallas warm as DR again.
+5. Update runbooks and confirm alarms/health checks point at the restored topology.

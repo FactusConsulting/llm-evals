@@ -1,0 +1,251 @@
+# .NET / C#
+
+**DN1 — class vs struct**
+- `class` = reference type: instances live on the heap, GC-managed, assignment copies the *reference*. Supports inheritance.
+- `struct` = value type: copied on assignment, usually stack-allocated (or inline in containing object), sealed, no parameterless ctor you can define (pre-C# 10), boxes when cast to `object`/interface.
+- Use a struct when: small (rule of thumb ≤16 bytes), immutable, value semantics, short-lived, high volume (e.g., `Point`, `Money`, `DateTime`-like types). Otherwise use a class to avoid copying costs and boxing. `record struct` gives value semantics + generated equality.
+
+**DN2 — IEnumerable<T> vs IQueryable<T>**
+- `IEnumerable<T>`: LINQ-to-Objects. Operands are compiled delegates; all filtering/sorting happens **in memory** after data is loaded.
+- `IQueryable<T>`: builds an **expression tree** that a provider (e.g., EF Core) translates into SQL (or another query language).
+- Why it matters: `db.Users.Where(u => u.Active)` on `IQueryable` becomes `WHERE Active = 1` in SQL; if you call `.AsEnumerable()` first (or use `IEnumerable`), the whole table is pulled into memory and filtered client-side — a classic performance bug. Both are deferred until enumeration.
+
+**DN3 — async/await, Task vs ValueTask**
+- `async/await`: the compiler rewrites the method into a state machine. `await` on an incomplete awaitable registers a continuation and returns to the caller; the thread is freed (no blocking). On completion the state machine resumes.
+- `Task`: a heap-allocated representation of an async operation (hot path allocation).
+- `ValueTask<T>`: a struct that either wraps the result directly (sync completion) or a `Task`/`IValueTaskSource`. Avoids allocation when methods frequently complete synchronously.
+- Use `ValueTask` only for hot paths with high sync-completion rates. Caveats: a `ValueTask` may be awaited **only once**, can't be awaited by multiple consumers, shouldn't be stored, and doubles the struct size — default to `Task` otherwise.
+
+**DN4 — DI and lifetimes**
+- The container (Microsoft.Extensions.DependencyInjection) constructs objects and injects dependencies (constructor injection primarily).
+- **Transient**: new instance every resolution. **Scoped**: one instance per scope (per HTTP request in ASP.NET Core). **Singleton**: one instance for the app lifetime.
+- Classic bug: injecting a Scoped service (e.g., `DbContext`) into a Singleton — a **captive dependency**. The scoped instance is captured forever, shared across all requests → data leakage, thread-safety errors, `ObjectDisposedException` when its scope is disposed. Fix: inject `IServiceScopeFactory` and create a scope per operation, or use `IDbContextFactory<T>`.
+
+**DN5 — string vs ReadOnlySpan<char>**
+- `string`: immutable heap object; slicing (`Substring`) allocates new strings.
+- `ReadOnlySpan<char>`: a `ref struct` — a window over existing memory (string, array, stack buffer) with no allocation or copy. Slicing is O(1).
+- Use `Span<T>`/`ReadOnlySpan<T>` in parsing/serialization hot paths (e.g., parsing protocols, CSV, numbers via `int.Parse(span)`). Constraints: ref structs can't be stored on the heap, can't be fields of normal classes, can't cross `await`/`yield` boundaries.
+
+**DN6 — GC, generations, LOH, IDisposable**
+- .NET uses a tracing, generational GC. **Gen 0**: new objects, collected most often, very cheap (most objects die young). **Gen 1**: buffer between short- and long-lived. **Gen 2**: long-lived objects, collected rarely and expensively. Survivors are promoted. Collections are "stop-the-world" (with concurrent/background GC reducing pauses).
+- **LOH**: objects ≥ 85,000 bytes go straight to the LOH, treated as Gen 2; historically not compacted (can be enabled) → fragmentation risk. Avoid large transient allocations.
+- **IDisposable**: the GC reclaims *memory* non-deterministically, but can't reliably release *unmanaged* resources (file handles, sockets, DB connections, native memory) in a timely way. `IDisposable` + `using` gives deterministic cleanup; finalizers are only a safety net.
+
+**DN7 — ConfigureAwait(false) and SynchronizationContext**
+- Default: `await` captures the current `SynchronizationContext` (or `TaskScheduler`) and resumes the continuation on it — e.g., back on the UI thread in desktop apps, or the ASP.NET (pre-Core) request context.
+- `ConfigureAwait(false)`: don't resume on the captured context; continue on a thread-pool thread.
+- Use it in **library code** (no need for any context, avoids deadlocks like `Result`/`.Wait()` on the UI thread and improves throughput). Do **not** use it in UI/event-handler code where you touch UI elements after the await. ASP.NET Core has no `SynchronizationContext`, so it's not strictly needed there, but libraries should still use it since they may be called from UI apps.
+
+**DN8 — .NET 8/9 features**
+- **Primary constructors (C# 12)**: parameters declared on the class/struct declaration, captured into fields/used in members.
+- **Collection expressions (C# 12)**: `[1, 2, 3]`, spreads `[.. a, x]`, target-typed to arrays, `List<T>`, spans, immutable collections.
+- **FrozenDictionary/FrozenSet (.NET 8)**: immutable collections optimized for **read-heavy** lookups (higher construction cost, faster reads than `Dictionary`); ideal for static lookup tables built once at startup.
+
+```csharp
+public class OrderService(IOrderRepository repo, ILogger<OrderService> logger)
+{
+    public Task<Order?> GetAsync(int id)
+    {
+        logger.LogInformation("Fetching {Id}", id);
+        return repo.FindAsync(id);
+    }
+}
+// Program.cs
+builder.Services.AddScoped<OrderService>();
+```
+
+**DN9 — ObjectDisposedException on DbContext under load**
+- Likely causes: (1) a **captive dependency** — the scoped `DbContext` was captured by a singleton (e.g., a hosted service or cached service) and used after its request scope was disposed; (2) the same `DbContext` instance used **concurrently** by parallel tasks (DbContext is not thread-safe), which also manifests as disposed-state or "second operation started" errors.
+- EF Core/DI interaction: `AddDbContext` registers the context as **scoped** — one instance per request, disposed at scope end.
+- Fix: inject `IServiceScopeFactory` into singletons/background services and create a scope per unit of work; use `IDbContextFactory<T>` for parallel work; never share one context across concurrent operations; avoid `.Result`/async-void patterns that leak contexts across lifetimes.
+
+**DN10 — record vs class vs record struct**
+- `record` (reference type): compiler-generated value-based `Equals`/`GetHashCode`, `ToString` printing, `with` expressions for non-destructive mutation, positional init properties. Still a heap reference with identity semantics for reference equality if you choose.
+- `record struct`: same ergonomics as a value type.
+- Choose: `record` for immutable DTOs/messages/value objects; `class` for entities with identity/lifecycle (EF entities, services); `record struct` for small immutable value-like data where allocation cost matters.
+
+**DN11 — ref / out / in**
+- `ref`: caller must initialize; callee may read **and write**; changes visible to caller.
+- `out`: caller needn't initialize; callee **must** assign before returning. Used for multiple return values (`int.TryParse`).
+- `in`: pass by reference but read-only contract (best with `readonly struct` to avoid defensive copies). Used for perf with large structs.
+- Combine with `ref readonly` returns and `ref struct` types for zero-copy APIs.
+
+**DN12 — Nullable reference types**
+- With `#nullable enable`, reference types are non-nullable by default; `string?` declares possible null. The compiler does **flow analysis** (null-state tracking) and warns on possible null dereference or assigning null to non-nullable. It's purely compile-time — no runtime wrapper. Attributes like `[NotNullWhen]`, `[MaybeNull]` refine analysis.
+- `int?` is `Nullable<int>` — a real runtime struct with `HasValue`/`Value`; boxing/`GetValueOrDefault` behave differently. NRT annotations are erased; `int?` exists at runtime.
+
+**DN13 — LINQ**
+- LINQ = uniform query API over collections/DBs/XML etc. **Method syntax**: extension methods with lambdas (`list.Where(x => x > 5)`). **Query syntax**: `from x in list where x > 5 select x` — compiles to the same method calls; some operators (`Count`, `FirstOrDefault`, `TakeWhile`) exist only in method syntax.
+- **Deferred execution**: most operators build a query; it runs when enumerated. Consequences: re-enumeration re-executes (surprising DB round-trips or changed results); `ToList()`/`ToArray()` materialize. Immediate operators: `Count`, `Sum`, `First`, `ToList`.
+
+**DN14 — Generic constraints**
+- `where T : class` — reference type (or nullable ref type). `where T : struct` — non-nullable value type. `where T : new()` — has a public parameterless ctor (enables `new T()`). `where T : IComparable<T>` — supports `CompareTo`, enabling sorting/comparison in the generic code.
+- Constraints combine: `where T : class, IComparable<T>, new()`. Also `notnull`, `unmanaged`, `where T : BaseClass`, multiple interface constraints. Use multiple constraints when the generic algorithm needs several capabilities (e.g., a cache requiring reference semantics + a key interface).
+
+**DN15 — abstract class vs interface**
+- Abstract class: can hold state (fields), constructors, non-public members, implemented methods; single inheritance. Interface: pure contract (historically), multiple implementation.
+- C# 8 **default interface methods** let interfaces provide implementations (and static/abstract interface members), blurring the line — but interfaces still can't have instance fields/state, and conflicting default implementations must be resolved by explicit override. Rule of thumb: interface for capabilities/contracts, abstract class for shared implementation scaffolding.
+
+**DN16 — ASP.NET Core middleware**
+- The pipeline is an ordered chain of `RequestDelegate`s; each middleware can act before/after calling `next`.
+- `app.Use(...)`: adds middleware that may run code before/after `next` or short-circuit. `app.Run(...)`: terminal — never calls next. `app.Map("/path", branch => ...)`: branches the pipeline for matching paths.
+- Ordering matters: `UseExceptionHandler`/`UseDeveloperExceptionPage` first (must wrap everything), then HTTPS redirection/HSTS, static files, routing, CORS, authentication, **authorization** (must be after UseRouting, before endpoints), then `MapControllers`/`MapRazorPages`.
+- Exception handling middleware: placed early, catches exceptions thrown by downstream middleware/endpoints; `UseExceptionHandler("/error")` can re-execute the pipeline against an error path; `IExceptionHandler` (.NET 8) allows multiple handlers.
+
+**DN17 — Channel<T>**
+- `System.Threading.Channels` provides async producer/consumer queues with single/multiple readers and writers, full `async/await` support, and backpressure.
+- vs `BlockingCollection<T>`: BlockingCollection is synchronous/blocking (threads park), older, wraps an `IProducerConsumerCollection`; Channels are non-blocking, awaitable, cancellation-friendly, and better for async pipelines.
+
+```csharp
+var channel = Channel.CreateBounded<int>(new BoundedChannelOptions(capacity: 100)
+{
+    FullMode = BoundedChannelFullMode.Wait   // writers await when full => backpressure
+});
+
+// Producer
+await channel.Writer.WriteAsync(item, ct);
+
+// Consumer
+await foreach (var item in channel.Reader.ReadAllAsync(ct))
+    await ProcessAsync(item, ct);
+```
+`Wait` mode makes producers slow down to consumer speed instead of dropping/unbounded growth.
+
+**DN18 — Source Generators**
+- Roslyn-based compile-time code generation: a generator inspects the syntax/semantic model and adds new C# source files (usually completing `partial` types). Zero runtime cost, AOT-compatible, debugger-visible generated code.
+- vs **reflection**: reflection runs at runtime (startup cost, trimming-unfriendly, no compile-time errors). vs **IL weaving** (PostSharp, Fody): rewrites IL after compilation — opaque to the compiler/IDE, can break debugging and analyzers.
+- **IIncrementalGenerator** vs `ISourceGenerator`: incremental generators define a cached pipeline of transform steps with value equality; Roslyn re-runs only the steps whose inputs changed, making IDE responsiveness dramatically better. `ISourceGenerator` re-executes wholesale on every keystroke.
+
+**DN19 — TPL Dataflow**
+- `System.Threading.Tasks.Dataflow` builds message-passing pipelines from blocks:
+  - **BufferBlock<T>**: FIFO queue; distributes messages to linked targets.
+  - **TransformBlock<TIn,TOut>**: transforms each item (1:1), optionally parallel via `MaxDegreeOfParallelism`, with bounded capacity.
+  - **ActionBlock<T>**: terminal consumer performing an action per item.
+- Blocks are linked (`LinkTo`), support `BoundedCapacity` backpressure, completion propagation (`PropagateCompletion`), and batching.
+- vs Channels: Channels are a lower-level, lighter-weight async queue — you write the processing loops yourself. Dataflow is higher-level (built-in transforms, parallelism throttling, graph linking, broadcast/join) but heavier. Use Channels for simple queues; Dataflow for multi-stage graphs with per-stage parallelism and capacity control.
+
+**DN20 — Minimal APIs**
+- Endpoint routing via `app.MapGet("/x", handler)` with lambdas/methods — no controller classes; great startup time, AOT/trimming friendly.
+- vs controllers: controllers give conventions (model binding attributes, filters, versioning conventions, richer action results); Minimal APIs are more explicit and lower ceremony.
+- Trade-offs: testable via `WebApplicationFactory`/`HttpClient` against the app (or `RequestDelegate` directly); filters exist as `IEndpointFilter` (per-endpoint/group pipeline that can short-circuit or wrap the handler) but are less rich than MVC's authorization/resource/result filters; OpenAPI support is built-in since .NET 9 (`AddOpenApi`/`MapOpenApi`), with typed results (`TypedResults`) improving generated docs.
+- **Route groups**: `var group = app.MapGroup("/products").WithTags("Products").RequireAuthorization();` shares prefix and metadata across endpoints.
+
+---
+
+# Python
+
+**P1 — list vs tuple; set vs frozenset**
+- `list`: mutable, ordered, resizable. `tuple`: immutable, ordered, hashable (if elements are), fixed structure — use for heterogeneous records, dict keys, return values.
+- `set`: mutable, unordered, unique elements. `frozenset`: immutable version, hashable — usable as dict key or set member.
+
+**P2 — GIL**
+- The GIL is a CPython mutex allowing only one thread to execute Python bytecode at a time. It protects interpreter internals (refcounting) but prevents CPU-bound **parallelism** across threads. I/O-bound threads are fine — the GIL is released during I/O and by many C extensions (NumPy).
+- Workarounds: `multiprocessing`/`ProcessPoolExecutor`, native extensions that release the GIL, `asyncio` for I/O concurrency, subinterpreters, and Python 3.13's experimental free-threaded build (PEP 703).
+
+**P3 — copy vs deepcopy**
+- `copy.copy` (shallow): copies the outer container; inner objects are **shared references**. `copy.deepcopy`: recursively copies nested objects.
+- Surprise example:
+```python
+import copy
+a = [[1, 2], [3, 4]]
+b = copy.copy(a)
+b[0].append(99)   # mutates shared inner list
+print(a)          # [[1, 2, 99], [3, 4]]  — a changed too!
+```
+
+**P4 — Decorators + timing decorator**
+A decorator is a callable that wraps a function, adding behavior; `@deco` is sugar for `f = deco(f)`.
+
+```python
+import functools, time
+
+def timed(fn):
+    @functools.wraps(fn)          # preserves name/docstring
+    def wrapper(*args, **kwargs):
+        start = time.perf_counter()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            print(f"{fn.__name__} took {time.perf_counter() - start:.4f}s")
+    return wrapper
+
+@timed
+def work(): ...
+```
+
+**P5 — Generators and yield**
+- A generator function (containing `yield`) returns a lazy iterator that pauses/resumes, keeping local state between `next()` calls. Memory-efficient (one item at a time), supports infinite sequences, but single-pass.
+- vs returning a list: a list materializes everything eagerly in memory; a generator computes on demand.
+- `yield from iterable` delegates to a subgenerator — forwards yielded values and `send`/`throw`, and yields the subgenerator's return value.
+
+**P6 — asyncio event loop**
+- The event loop runs coroutines, multiplexing them over one thread via non-blocking I/O and callbacks; `await` yields control at suspension points.
+- `asyncio.run(coro)`: creates/tears down a loop and runs the entry coroutine (one per program). `asyncio.gather(*aws)`: starts awaitables concurrently and awaits all, returning results in order (raises on first exception by default). `asyncio.create_task(coro)`: schedules a coroutine to run concurrently *now-ish* and returns a `Task` you can await later.
+- `time.sleep()` blocks the whole thread — the loop can't switch coroutines, freezing everything. Use `await asyncio.sleep()`.
+
+**P7 — MRO**
+- Python 3 uses **C3 linearization**: each class's MRO preserves declared base order, parents before children, and is monotonic/consistent.
+- Diamond case: `D(B, C)`, both `B` and `C` inherit `A`. `D.__mro__` is `D → B → C → A → object`. Attribute lookup walks that order: `B` has no `who`, so `C.who` wins — prints **"C"**. `A`'s implementation is never reached even though `B` inherits from `A`, because `C`'s override appears earlier in the MRO. C3 exists precisely to forbid inconsistent hierarchies (e.g., `class D(C, B)` where that order can't be linearized) and to keep `super()` cooperative.
+
+**P8 — Metaclasses vs __init_subclass__**
+- A metaclass is the class of a class; it controls class **creation** (`__prepare__`, `__new__`, `__init__` on the metaclass). Use when you must alter the namespace before the class body executes or control instantiation of classes themselves — e.g., ORMs (Django's `ModelBase` collecting fields), ABCs (`ABCMeta`), plugin registries with strict validation.
+- `__init_subclass__` (on the base class) is a lightweight hook called after each subclass is created — perfect for registration, validation, or auto-adding methods without metaclass-compatibility headaches. Practical: a plugin base class that registers every subclass in a dict.
+- Prefer `__init_subclass__` unless you need namespace transformation or to control `type` itself.
+
+**P9 — multiprocessing vs threading vs concurrent.futures**
+- `threading`: threads in one process; GIL prevents CPU parallelism — good for I/O-bound work.
+- `multiprocessing`: separate processes, true parallelism for CPU-bound tasks; each process has its own interpreter and memory.
+- `concurrent.futures`: high-level pool API (`ThreadPoolExecutor`, `ProcessPoolExecutor`) with futures — preferred interface over raw threads/processes.
+- Pickling implications: arguments and return values crossing process boundaries must be picklable — lambdas, closures, nested functions, open file handles, and unpicklable objects fail; there's real serialization overhead (favor chunked `map`, `imap_unordered`); start methods (`fork` vs `spawn`) affect what's inherited.
+
+**P10 — __slots__**
+- Declares a fixed set of instance attributes; instances get no `__dict__`. Benefits: large memory savings (often 50%+ per instance), slightly faster attribute access. Prevents: adding undeclared attributes, and (unless included) `__weakref__`; complicates multiple inheritance (two slotted bases conflict) and some serialization patterns. Use for large numbers of small objects; `@dataclass(slots=True)` (3.10+) makes it easy.
+
+**P11 — Virtual environments**
+- A venv is an isolated interpreter environment with its own `site-packages`, preventing dependency conflicts between projects and polluting the system Python.
+- `venv`: stdlib since 3.3 (PEP 405). `virtualenv`: third-party predecessor, faster creation, supports older Pythons. `conda`: language-agnostic environment/package manager that also installs non-Python binaries (MKL, CUDA) — common in data science.
+
+**P12 — Comprehensions**
+- `[f(x) for x in it if p(x)]`, `{k: v for ...}`, `{x for ...}` — concise, optimized construction of list/dict/set. Generator expression `(f(x) for x in it)` is the lazy variant.
+- `map(f, it)` / `filter(p, it)` do the same lazily; comprehensions are usually more readable when the transform is a Python expression, while `map`/`filter` shine when you already have a named function. Prefer comprehensions for readability; prefer generator expressions for large/streamed data.
+
+**P13 — == vs is; interning**
+- `==` calls `__eq__` (value equality); `is` compares identity (same object in memory). Use `is` for `None`/sentinels.
+- Interning: CPython caches small ints (-5..256) and some strings (identifier-like literals), so `a is b` can be `True` for equal small values. It's an implementation detail — never rely on it; use `==` for value comparison.
+
+**P14 — *args, **kwargs, positional/keyword-only**
+- `*args` collects extra positional args into a tuple; `**kwargs` collects extra keyword args into a dict.
+- `/` ends **positional-only** parameters; `*` begins **keyword-only** parameters:
+```python
+def f(a, b, /, c, *, d): ...   # a,b positional-only; d keyword-only
+f(1, 2, 3, d=4)                # OK
+f(1, 2, c=3, d=4)              # OK
+f(a=1, ...)                    # TypeError for a
+```
+
+**P15 — Context managers**
+- Objects usable with `with`, implementing `__enter__`/`__exit__` (the exit receives exception info and can suppress by returning True). The `@contextmanager` decorator turns a generator with `try/finally` into one.
+- Beyond files: DB transactions (commit/rollback), timing blocks, temporarily changing directories, acquiring locks, `contextlib.suppress`, `ExitStack` for dynamic resource stacks.
+
+**P16 — Type hinting**
+- Annotations used by static checkers (mypy/pyright) — not enforced at runtime.
+- `Union[int, str]` / `int | str`: either type. `Optional[X]` ≡ `X | None`. `Literal["a", "b"]`: restricted to exact values. `TypeVar("T")`: generics linking types across signatures. `Protocol`: structural typing — any object with matching methods satisfies it (static duck typing). Checkers use these to catch type errors before runtime and power IDE completion.
+
+**P17 — Data model (dunders)**
+- `__repr__`: unambiguous, for developers (fallback for `__str__`); `__str__`: user-friendly.
+- `__eq__`: value equality; `__hash__`: must agree (`a == b` ⇒ `hash(a) == hash(b)`) for dict/set correctness. **Defining `__eq__` without `__hash__` sets `__hash__ = None`** — instances become unhashable.
+- `__getattr__`: called only when normal lookup **fails** (lazy attributes, proxies). `__getattribute__`: called for **every** attribute access — overriding it is risky and easy to cause infinite recursion.
+
+**P18 — Descriptors**
+- Objects defining `__get__`/`__set__`/`__delete__`; attribute access on instances is routed through them by `type.__getattribute__`. **Data descriptors** (define `__set__`) take priority over instance `__dict__`; non-data descriptors don't.
+- `property` is a data descriptor wrapping fget/fset/fdel. `classmethod`/`staticmethod` are descriptors whose `__get__` binds (or doesn't bind) the instance/class. Plain functions are descriptors too — that's how bound methods get `self`.
+
+**P19 — Import system**
+- `import` first checks `sys.modules` (cache), then runs finders on `sys.meta_path` (the `PathFinder` searches `sys.path` entries) to produce a `ModuleSpec`; the matching **loader** creates the module and executes its code into it.
+- `sys.path`: search locations (script dir, `PYTHONPATH`, site-packages). `__init__.py`: marks a regular package and runs on import (can define `__all__`, re-exports). **Namespace packages** (PEP 420): packages without `__init__.py`, merged across multiple path entries.
+- Absolute imports resolve from `sys.path` roots; relative imports (`from . import x`, `from ..pkg import y`) resolve against the current package's `__name__` — they fail in scripts run directly. Finders locate modules; loaders execute them.
+
+**P20 — dataclasses vs attrs vs Pydantic**
+- `dataclasses` (stdlib): generates `__init__`, `__repr__`, `__eq__` from annotated fields; no validation. `attrs`: superset — validators, converters, slots, more hooks. **Pydantic**: runtime **validation and parsing/coercion** of data (JSON, env, API payloads), serialization, JSON Schema.
+- Key features: `__post_init__` for derived/validated setup after generated init; `field(default_factory=list)` for mutable defaults (never `= []`); `frozen=True` for immutability (and hashability); inheritance composes fields base-first, with rules about default ordering and safe field overriding.
+- Choose **Pydantic** when data crosses a trust boundary (REST/GraphQL payloads, config, ORM→API models) and needs validation/serialization; choose dataclasses for internal structured data with no external input; attrs when you want dataclasses-plus without Pydantic's validation focus.

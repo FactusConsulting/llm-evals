@@ -1,0 +1,29 @@
+**Verdict: Request changes** — blocking: the package does not compile as written.
+
+**Blocking / correctness**
+
+1. **cache/cache.go:5 — compile error.** `"context"` is imported but never used; `go build` fails with `imported and not used: "context"`. The tests in this PR cannot have been run against this code. Remove it, or better, put it to use per issue 2.
+
+2. **cache/cache.go:26 — goroutine leak, no lifecycle management.** `go c.evict()` starts a goroutine that loops forever; there is no `Close()`, stop channel, or cancellation path, and `time.Sleep` (line 54) is uninterruptible. Every `Cache` instance leaks a goroutine for the life of the process, and callers that create caches dynamically accumulate them. Both tests leak one each (cache_test.go:10, :24) — this would fail under `goleak`. The dangling `context` import suggests the intent was `New(ctx context.Context, ttl time.Duration)`; do that and cancel via `ctx.Done()`, or add an explicit `Close()`, and replace `Sleep` with a `time.Ticker` + `select`.
+
+3. **cache/cache.go:40-42 and 54 — expired entries are only reclaimed by the 1-minute sweeper.** `Get` returns a miss for an expired entry but leaves it in the map, and the sweep interval is hardcoded to `time.Minute` regardless of `ttl`. With a short TTL (e.g., the 100ms used in `TestSetGet`), the map can retain ~600× the live working set in dead entries between sweeps — memory grows without bound under sustained writes to distinct keys. Fix: lazily `delete` on an expired read in `Get`, and derive the sweep interval from `ttl` (e.g., `ttl/2`, clamped) or make it configurable.
+
+4. **cache/cache.go:21 — no `ttl` validation.** `New(0)` or a negative ttl silently produces a cache that never returns a hit (`expiresAt <= now`). Validate and return an error or panic with a clear message.
+
+5. **cache/cache.go:15-19 — no size bound.** There is no max-entries cap or eviction policy. With high-cardinality or attacker-influenced keys this is a memory-exhaustion vector, compounded by issue 3 (dead entries linger up to a minute). At minimum document the expectation; ideally add a capacity limit.
+
+**Performance**
+
+6. **cache/cache.go:56-62 — sweeper holds the exclusive lock across a full map scan.** Every minute, all `Set`/`Get`/`Delete` calls stall for O(n). Consider `sync.RWMutex` with a write lock taken only when a sweep actually deletes something, map sharding, or bounding the work per tick.
+
+**Tests**
+
+7. **cache_test.go:12-16 — timing-dependent test.** The first `Get` (line 12) flakes on slow/loaded CI if >100ms elapse after `Set`, and the `time.Sleep(200ms)` at line 16 slows the suite and can misfire under scheduler pressure. Inject a clock (a `now func() time.Time` field defaulting to `time.Now`) so expiry is deterministic; that refactor also makes `evict` testable, which it currently is not.
+
+8. **No concurrency coverage.** The mutex is the core correctness mechanism, yet nothing exercises concurrent `Set`/`Get`/`Delete`. Add a parallel test and run CI with `-race`.
+
+**Nits**
+
+- cache/cache.go:16 — `sync.Mutex` → `sync.RWMutex` so concurrent `Get`s don't serialize; caches are typically read-heavy.
+- cache/cache.go:11, 30, 36 — `interface{}` → `any` (Go ≥ 1.18), or make the cache generic (`Cache[V any]`) so callers avoid type assertions.
+- Exported `New`, `Cache`, `Set`, `Get`, `Delete` lack doc comments; also document the expiry boundary — with `After`, an entry is still served at exactly `expiresAt`.
