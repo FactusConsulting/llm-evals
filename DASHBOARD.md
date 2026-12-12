@@ -157,6 +157,38 @@ repeated lines. Gate mode is for "did this build change anything", not for ranki
 ᵗ Hetzner tau2 used the other Hetzner model as the user simulator (the router key was
 rejected), the gx10 column used `workhorse`; the rows do not compare across that line.
 
+### Cost: Hetzner vs gx10
+
+Hetzner list prices, per million tokens excluding VAT, as of 8 December 2026
+([Hetzner](https://www.hetzner.com/ai/inference-api/)): GLM 5.3 €0.63 input / €0.158
+cached / €2.52 output; GLM 5.3 Flash €0.10 / €0.025 / €0.40. No base fee.
+
+gx10 running GLM-5.3-Flash Q2, measured on the four ds4 runs above: 4.05 M output tokens
+in 53.4 h (21.1 tok/s) at 120 W is 6.4 kWh — 14 DKK at 2.2 DKK/kWh, or **3.48 DKK per
+million output tokens** in electricity.
+
+| Per million output tokens, Flash | DKK |
+|---|---|
+| gx10, electricity only | **3.48** |
+| Hetzner, incl. 25% VAT | 3.73 |
+| Hetzner, excl. VAT | 2.98 |
+| Hetzner GLM-5.3 (full), incl. 25% VAT | 23.50 |
+
+| The same four ds4 runs (core + hard, 2 seeds) | Output tokens | Wall time | Cost |
+|---|---|---|---|
+| gx10, Flash Q2 | 4.05 M | 53 h | 14 DKK electricity |
+| Hetzner, Flash (retest) | 3.58 M | 5.0 h ᵖ | 11 DKK excl. VAT / 13 DKK incl. |
+| Hetzner, GLM-5.3 (retest) | 3.80 M | 5.8 h ᵖ | 72 DKK excl. VAT / 90 DKK incl. |
+
+ᵖ two suites ran in parallel on Hetzner.
+
+Per token, Flash costs the same on either side; Hetzner decodes about 4× faster. Input is
+under 2% of ds4's tokens, so input price barely matters here. Not
+counted: gx10 depreciation (about 12.6 DKK per million tokens at 25,000 DKK over three
+years running around the clock, far more than its electricity) and idle power. GLM-5.3
+does not fit on one gx10, and on Hetzner it costs 6.3× Flash per token without measuring
+better. EUR→DKK at 7.46.
+
 ## vLLM vs llama.cpp — same model, both engines
 
 How each model serves on **vLLM (GX10)** versus its **llama.cpp** serving. The question
