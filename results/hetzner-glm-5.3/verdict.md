@@ -26,15 +26,16 @@
   compressed onto one line with commas (`variable "x" { type = string, default = "..." }`),
   which HCL2 rejects. SC4-B, SC6-B and SC9-B fail exactly as they did on the Flash GGUF.
   The validator agrees with the judges on 10 of 10 Part B items.
-- **ds4-eval core (gate, temp 0): 80.43%** (74/92). Behind the gx10 three-way models (90.8-92.9%,
-  measured at temp 1.0), and the cause is visible: **at temperature 0 the model falls into a
-  reasoning loop on about a third of the cases.** 28 of 92 cases hit the 65,536-token ceiling,
-  27 of them with more than 50 repeated reasoning lines. The forced closure rescued 14 of the
-  28; 11 still had no answer and scored 0. COMPSEC (code review) is 17/17.
-- **ds4-eval hard: 82.0%** (41/50). MMLU-Pro 93.3%, LiveBench 5/5, Juliet 4/5, OlympiadBench
-  4/10. 12 forced, 5 no answer.
-- **BFCL: 81.1% overall** (227/280); 84.8% (212/250) on the 9 categories with no errors; multi_turn_base 50% with 8 of 30
-  cases lost to server 500s (see below).
+- **ds4-eval core (`measure`, seeds 1+2): 91.3% mean** (92.4 / 90.2). AIME 25/25, COMPSEC
+  17/17, GPQA 21/24 mean, SuperGPQA 20/25 mean. Level with the gx10 three-way models
+  (90.8-92.9%) and with hosted GLM-5.3-Flash (90.2%).
+- **ds4-eval hard (`measure`, seeds 1+2): 86.0% mean** (spread 0.0 pp). MMLU-Pro 28/30,
+  OlympiadBench 5/10, LiveBench 5/5, Juliet 5/5. Flash hosted 87.0%, Flash Q2 on gx10 88.0%.
+  The 65,536-token server cap still costs 2-5 cases per run (GPQA on core, OlympiadBench on hard).
+- The round-1 gate numbers (temp 0: core 80.43%, hard 82.0%) were a **reasoning-loop
+  artefact** of temperature 0, not weaker reasoning; see [ds4-eval](#ds4-eval).
+- **BFCL: 80.7%** (226/280) on the retest with 0 errors; round 1 81.1% (227/280) with 8
+  multi_turn_base cases lost to server 500s. Behind hosted GLM-5.3-Flash (84.6%) either way.
 - **tau2 airline: avg reward 0.896, pass^1 0.863, pass^4 0.750**, with **Hetzner GLM-5.3-Flash
   as the customer**: not comparable with workhorse-simulated runs.
 - **Agentic: 90.7%** (272/300), 27/30 verified. AG21 and AG27 fail for harness reasons (below).
@@ -65,19 +66,45 @@ single-run uncertainty and no range.
 
 ## ds4-eval
 
+Headline: `--mode measure` (temp 1.0, top_p 1.0, min_p 0.05), seeds 1 and 2,
+`--max-tokens 65536`, the three-way campaign's mode
+(`external/results/hetzner-glm-5.3/retest-20261211-205612/`).
+
+| Suite | Mean | Per seed | Sources (mean of 2 seeds) | Unstable | Forced / truncated (both seeds) | Tokens per correct |
+|---|---|---|---|---|---|---|
+| core | **91.3%** | 92.4 / 90.2 | AIME 25/25, GPQA 21/24 (+1/1 modified), SuperGPQA 20/25, COMPSEC 17/17 | 4/92 | 8 / 6 | 11,484 |
+| hard | **86.0%** | 86.0 / 86.0 | MMLU-Pro 28/30, OlympiadBench 5/10, LiveBench 5/5, Juliet 5/5 | 6/50 | 11 / 7 | 8,442 |
+
+The misses that remain are mostly the cap: GPQA recWxGU8Q4YReJ1tb and recZWeueB7lSPR6wN hit
+66,048 tokens on both seeds, and 7 of 10 OlympiadBench cases hit it on at least one seed.
+SuperGPQA's 4 stable misses are ordinary wrong answers.
+
+**Hosted vs gx10** (two seeds at temp 1.0 each; Hetzner `measure`, gx10 `served`):
+
+| | core | hard | GPQA / SuperGPQA / AIME | MMLU-Pro / OlympiadBench | BFCL |
+|---|---|---|---|---|---|
+| **GLM-5.3, Hetzner** | **91.3%** | 86.0% | 87.5 / 80.0 / 100% | 93.3 / 50.0% | 80.7% |
+| GLM-5.3-Flash, Hetzner | 90.2% | 87.0% | 89.6 / 80.0 / 98.0% | 91.7 / 60.0% | 84.6% |
+| GLM-5.3-Flash UD-Q2_K_XL, gx10 (served) | 90.8% | 88.0% | 87.5 / 84.0 / 96.0% | 95.0 / 60.0% | 80.0% |
+
+On ds4 the three sit within ~2 pp of each other, about one or two cases; the full model is
+not measurably stronger than Flash at this sample size. gx10 runs with
+`--reasoning-budget 65536` on a 126,976-token ceiling; Hetzner has no budget and caps output
+at 65,536, which is where hard loses its OlympiadBench cases.
+
+### Round 1, gate mode (temp 0) — superseded, kept for the record
+
 | Suite | Score | Sources | Forced | No answer after force | 5xx retried |
 |---|---|---|---|---|---|
-| core, gate mode (temp 0, seed 0, fixed nonce), `--max-tokens 98304` (effective 65,536) | **74/92 = 80.43%** | AIME 20/25, GPQA 18/24 (+1/1 modified), SuperGPQA 18/25, COMPSEC 17/17 | 28 | 11 | 3 |
-| hard, gate mode, `--max-tokens 65536` | **41/50 = 82.0%** | MMLU-Pro 28/30, OlympiadBench 4/10, LiveBench 5/5, Juliet 4/5 | 12 | 5 | 0 |
+| core, gate mode (temp 0, seed 0, fixed nonce), `--max-tokens 98304` (effective 65,536) | 74/92 = 80.43% | AIME 20/25, GPQA 18/24 (+1/1 modified), SuperGPQA 18/25, COMPSEC 17/17 | 28 | 11 | 3 |
+| hard, gate mode, `--max-tokens 65536` | 41/50 = 82.0% | MMLU-Pro 28/30, OlympiadBench 4/10, LiveBench 5/5, Juliet 4/5 | 12 | 5 | 0 |
 
-**The reasoning loop at temperature 0 is the finding.** On a looping case the reasoning
-repeats the same lines for 10-15 minutes until the 65,536-token ceiling (core: 27 cases with
->50 repeated reasoning lines, up to ~4,000). Of the 18 wrong core answers, 11 are cases with
-no answer at all, not wrong answers. 2.4 M completion tokens for 92 core cases (26k per case
-on average; ~32k per correct answer). Gate mode is the runbook's reproducibility preset; the
-gx10 three-way numbers in DASHBOARD.md are temp-1.0 `measure` runs, so the two are not the
-same measurement. A `measure` or `served` run would show whether the loop is a temp-0
-artefact; that was not in scope.
+These numbers mislead: at temperature 0 the reasoning falls into a loop on about a third of
+the cases and repeats the same lines for 10-15 minutes until the 65,536-token cap (core: 27
+cases with >50 repeated lines, ~18,500 repeated lines in total). Of the 18 wrong core
+answers, 11 had no answer at all. At temp 1.0 the same cases do not loop: repeated lines
+fall from ~18,500 to 251 / 936 per seed and forced closures from 28 to 3 / 5. Temp 0 →
+loops → cap, not wrong answers.
 
 ## Rank suites
 
@@ -96,6 +123,11 @@ artefact; that was not in scope.
 | live_parallel_multiple | 70.8% (17/24) |
 | multi_turn_base | 50.0% (15/30, **8 are HTTP 500s**) |
 | **all 280** | **81.1%** (227/280); 83.5% (227/272) without the failed cases |
+
+**BFCL retest** (same settings, `retest-20261211-205612/bfcl/`): **226/280 = 80.7%, 0 inference
+errors**. multi_turn_base 19/30 with no 500s, but live_parallel 9/16, live_parallel_multiple
+16/24, simple_python 26/30 and irrelevance 21/30 dropped, so the total is flat. The gap to
+hosted GLM-5.3-Flash (84.6%) is real, not the 500s.
 
 The 500s (`cannot schedule new futures after shutdown`) are server-side and intermittent: a
 rerun of multi_turn_base alone (`bfcl-multi_turn_rerun/`) scored 15/30 again with 5 different
@@ -192,8 +224,8 @@ the 16k pass). BFCL and tau2 run on the eval server and do not record tokens.
 
 On what this endpoint can be measured on, GLM-5.3 sits in the knowledge top band (98.38%,
 one run), is strong at agentic tool use (95% once the two harness-defect tasks are removed) and in
-tau2 with a non-standard customer, and shares GLM-5.3-Flash's one-line HCL defect. Its ds4
-numbers are held down by temp-0 reasoning loops into a 65,536-token server cap rather than by
-wrong answers. Before it is ranked against the gx10 models, rerun ds4 in `measure` mode with
-two seeds to match the three-way campaign, and rerun tau2 with `workhorse` once a router key
-is available.
+tau2 with a non-standard customer, and shares GLM-5.3-Flash's one-line HCL defect. On ds4 in
+`measure` mode it scores 91.3% core / 86.0% hard, level with Flash hosted and Flash Q2 on gx10;
+the round-1 temp-0 deficit was reasoning loops into the 65,536-token cap. On tool calling
+(BFCL 80.7%, 0 errors) it trails Flash. Remaining: rerun tau2 with `workhorse` once a router
+key is available.
