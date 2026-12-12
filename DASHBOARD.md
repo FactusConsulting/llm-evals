@@ -115,6 +115,48 @@ The IQ2_M loop pass ran with a 16,384-token reasoning budget and the others with
 their empty-answer counts do not compare. GLM's ds4 seed-1 runs predate the stall
 detector, and most of its core seed 1 ran without the reasoning budget.
 
+## Hetzner hosted inference, December 2026 — the external suites
+
+GLM-5.3 and GLM-5.3-Flash through Hetzner's inference API (`z-ai/glm-5.3`,
+`z-ai/glm-5.3-flash`, both NVFP4), with the gx10 Q2 column from the table above as the
+self-hosted reference. ds4 is `--mode measure` (temperature 1.0, top_p 1.0, min_p 0.05),
+two seeds, `max_tokens` 65,536 — Hetzner's cap, with no reasoning budget. Evidence:
+[GLM-5.3 verdict](results/hetzner-glm-5.3/verdict.md) ·
+[Flash verdict](results/hetzner-glm-5.3-flash/verdict.md).
+
+| | GLM-5.3 Hetzner | GLM-5.3-Flash Hetzner | GLM-5.3-Flash UD-Q2_K_XL gx10 |
+|---|---|---|---|
+| Knowledge (370) | 98.38% | 98.51% | **98.69%** |
+| Knowledge Part B (code/IaC) | 70.0% | 65.0% | **73.3%** |
+| GPQA Diamond | 87.5% | **89.6%** | 87.5% |
+| SuperGPQA | 80.0% | 80.0% | **84.0%** |
+| AIME 2025 | **100%** | 98.0% | 96.0% |
+| Code review (COMPSEC) | **100%** | 94.1% | 97.1% |
+| MMLU-Pro | 93.3% | 91.7% | **95.0%** |
+| OlympiadBench | 50.0% | **60.0%** | **60.0%** |
+| ds4 core, mean of 2 seeds | **91.3%** | 90.2% | 90.8% |
+| ds4 hard, mean of 2 seeds | 86.0% | 87.0% | **88.0%** |
+| Unstable cases (of 142) | 10 | **7** | 13 |
+| BFCL (tool calling) | 80.7% | **84.6%** | 80.0% |
+| tau2 airline avg reward / pass^2 ᵗ | **0.90** / 0.81 | 0.89 / **0.85** | 0.74 / 0.60 |
+| Loop flags /12 | **1** | 2 | 2 |
+| Tokens per correct answer (ds4) | 14,947 | 14,156 | 15,078 |
+
+All three sit within one case per run on ds4, inside the 7–13 cases that change between
+seeds, so ds4 does not rank them. **BFCL** is the one gap that held on a rerun: hosted
+GLM-5.3 scored 80.7% with no request errors, against 84.6% for hosted Flash. Hetzner's
+65,536-token cap still costs 2–5 ds4 cases per run (GPQA on core, OlympiadBench on hard)
+that gx10 solves with 126,976 tokens and a reasoning budget, so the hosted ds4 numbers are
+a slight lower bound.
+
+**The first Hetzner ds4 round is superseded.** It ran `eval-tier gate` — temperature 0,
+seed 0 — and GLM-5.3 looped in its reasoning until the cap: 28 forced answers on core,
+18,500 repeated lines, 80.4%. Sampling cut that to 3–5 forced answers and 251–936
+repeated lines. Gate mode is for "did this build change anything", not for ranking models.
+
+ᵗ Hetzner tau2 used the other Hetzner model as the user simulator (the router key was
+rejected), the gx10 column used `workhorse`; the rows do not compare across that line.
+
 ## vLLM vs llama.cpp — same model, both engines
 
 How each model serves on **vLLM (GX10)** versus its **llama.cpp** serving. The question
