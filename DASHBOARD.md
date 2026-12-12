@@ -218,11 +218,12 @@ and replayed from the commit the accepted change was made against. Both models r
 clone, 60 min cap. Two Opus judges scored blind, A/B randomised per task.
 [Report](results/blind-ab-glm53-vs-flash/REPORT.md).
 
-| 17 tasks where both judges agree | GLM-5.3 | Flash |
+| | GLM-5.3 | Flash |
 |---|---|---|
-| Judge preference | **13 wins**, 1 tie | 3 wins |
-| Sign test, wins vs losses | p = 0.021 | |
-| Score delta (0–10), mean / median | **+0.49 / +0.62** | |
+| Preference, all 19 tasks ᵘ | **14 wins**, 1 tie | 4 wins |
+| Sign test, wins vs losses | p = 0.031 | |
+| Preference, 17 judge-agreed tasks | **13 wins**, 1 tie | 3 wins (p = 0.021) |
+| Score delta (0–10), mean / median, 17 tasks | **+0.49 / +0.62** | |
 | Automatic checks passed (all 19) | 24/36 | 25/36 |
 | Cost, all 19 tasks | €37.81 | **€3.84** |
 | Wall time, all 19 tasks | 5.8 h | **4.7 h** |
@@ -232,8 +233,10 @@ in judged quality — scope, completeness, design — not in pass/fail: the auto
 tie. Clearest wins: CI image-publish safety (+1.75), a Rust test race (+1.62), runner
 monitoring (+1.12). Flash won a post-quantum analysis, a .NET upgrade and S103 (where
 GLM-5.3 first answered without using its tools; rerun, still a narrow loss). One run per
-task: the direction is significant, the size is not pinned down. D290 and D496 split the
-judges and wait for the user's blind review.
+task: the direction is significant, the size is not pinned down.
+
+ᵘ D290 and D496 split the judges and were decided by the user, blind: D290 went to Flash,
+D496 to GLM-5.3. User verdicts carry no 0–10 score, so the score delta covers 17 tasks.
 
 
 ## vLLM vs llama.cpp — same model, both engines

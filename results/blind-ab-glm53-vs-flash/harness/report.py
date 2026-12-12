@@ -81,60 +81,74 @@ def main():
         net = sum(1 if u == 'glm53' else -1 if u == 'flash' else 0 for u in unbl if u)
         res = 'win' if net > 0 else 'loss' if net < 0 else 'tie'
         agree = prefs[0] == prefs[1]
-        if all(prefs): outcome[res] += 1
         if all(prefs) and not agree:
             disagree.append((task, prefs, 'opposite' if 'tie' not in prefs else 'partial (one tie)'))
         d = (per['glm53']['judge_mean'] - per['flash']['judge_mean']) if per['glm53']['judge_mean'] is not None and per['flash']['judge_mean'] is not None else None
-        if d is not None: deltas.append(d)
-        summary[task] = dict(mapping=amap, prefs=prefs, unblinded=unbl, result=res, agree=agree, delta=d, per=per)
-        rows.append((t, amap, per, prefs, unbl, res, agree, d))
-    # Tasks where the judges disagree go to the user for blind review, so REPORT.md must not
-    # reveal their A/B mapping: headline figures cover only the tasks the judges agree on;
-    # summary.json keeps the all-task figures.
-    pending = {x[0] for x in disagree}
-    outcome_all, deltas_all = dict(outcome), list(deltas)
-    outcome = {'win': 0, 'tie': 0, 'loss': 0}
-    for task, s in summary.items():
-        if task not in pending and all(s['prefs']): outcome[s['result']] += 1
-    deltas = [s['delta'] for task, s in summary.items() if task not in pending and s['delta'] is not None]
+        s = dict(mapping=amap, prefs=prefs, unblinded=unbl, judges_result=res, result=res, decided_by='judges (agree)' if agree else 'judges (split)',
+                 agree=agree, delta=d, per=per)
+        if task in USER_VERDICTS and not agree:
+            uv = USER_VERDICTS[task]; um = 'tie' if uv == 'tie' else amap[uv]
+            s.update(user_verdict=uv, user_verdict_model=um, decided_by='user blind review (judges split)',
+                     result='win' if um == 'glm53' else 'loss' if um == 'flash' else 'tie')
+        summary[task] = s
+        rows.append((t, amap, per, prefs, unbl, s['result'], agree, d))
+    # Judge-split tasks go to the user for blind review. Until the user decides one, REPORT.md
+    # must not reveal its A/B mapping. Score deltas cover only judge-agreed tasks: a user
+    # verdict has no 0-10 score.
+    pending = {x[0] for x in disagree if x[0] not in USER_VERDICTS}
+    user_decided = sorted(x[0] for x in disagree if x[0] in USER_VERDICTS)
+    agreed = [task for task, s in summary.items() if s['agree'] and all(s['prefs'])]
+    def tally(tasks):
+        o = {'win': 0, 'tie': 0, 'loss': 0}
+        for task in tasks: o[summary[task]['result']] += 1
+        return o
+    outcome = tally(agreed)
+    decided = agreed + user_decided
+    outcome_dec = tally(decided)
+    p_pref = sign_test(outcome['win'], outcome['loss']); p_dec = sign_test(outcome_dec['win'], outcome_dec['loss'])
+    deltas = [summary[task]['delta'] for task in agreed if summary[task]['delta'] is not None]
     w = sum(1 for x in deltas if x > 0); l = sum(1 for x in deltas if x < 0)
-    p_delta = sign_test(w, l); p_pref = sign_test(outcome['win'], outcome['loss'])
-    wa = sum(1 for x in deltas_all if x > 0); la = sum(1 for x in deltas_all if x < 0)
-    json.dump(dict(agreed_tasks=dict(outcome=outcome, deltas=deltas, sign_test_delta=dict(pos=w, neg=l, p=p_delta), sign_test_pref=p_pref),
-                   all_tasks=dict(outcome=outcome_all, mean_delta=statistics.mean(deltas_all) if deltas_all else None,
-                                  sign_test_delta=dict(pos=wa, neg=la, p=sign_test(wa, la)), sign_test_pref=sign_test(outcome_all['win'], outcome_all['loss'])),
-                   pending_user_review=sorted(pending), usage=usage, verification=vstat, tasks=summary), open(R / 'summary.json', 'w'), indent=1)
+    p_delta = sign_test(w, l)
+    json.dump(dict(judge_agreed_tasks=dict(n=len(agreed), outcome=outcome, sign_test_pref=p_pref, deltas=deltas,
+                                           mean_delta=statistics.mean(deltas) if deltas else None, median_delta=statistics.median(deltas) if deltas else None,
+                                           sign_test_delta=dict(pos=w, neg=l, p=p_delta)),
+                   decided_tasks=dict(n=len(decided), outcome=outcome_dec, sign_test_pref=p_dec,
+                                      note='judge-agreed tasks plus judge-split tasks decided by the user\'s blind review; score deltas exist only for judge-agreed tasks'),
+                   user_decided=user_decided, user_verdicts=USER_VERDICTS, pending_user_review=sorted(pending),
+                   usage=usage, verification=vstat, tasks=summary), open(R / 'summary.json', 'w'), indent=1)
 
     fmtc = lambda c: ' '.join(f'{k}:{"✓" if v else "✗"}' for k, v in c.items()) or '—'
-    noop = [t['id'] for t in D['tasks'] if t['id'] not in pending and any(not (R / t['id'] / 'runs' / m / 'diff.patch').read_text().strip() for m in PRICE)]
-    deltas_ex = [summary[t['id']]['delta'] for t in D['tasks'] if t['id'] not in noop and t['id'] not in pending and summary[t['id']]['delta'] is not None]
-    w_ex = sum(1 for x in deltas_ex if x > 0); l_ex = sum(1 for x in deltas_ex if x < 0)
+    noop = [task for task in agreed if any(not (R / task / 'runs' / m / 'diff.patch').read_text().strip() for m in PRICE)]
     agree_n = sum(1 for s in summary.values() if s['agree'])
-    noop_txt = ', '.join(f'{t} ({", ".join(NAME[m] for m in PRICE if not (R / t / "runs" / m / "diff.patch").read_text().strip())})' for t in noop)
     L = ['# Blind A/B: GLM-5.3 vs GLM-5.3-Flash on the user\'s real tasks', '',
-         f'19 tasks mined from the user\'s own sessions, each replayed from the commit the accepted change was made against. Both models ran in `pi -p` (Hetzner, `:high` → reasoning_effort max, 65 536 max completion tokens), same prompt, isolated clone, 60 min cap. Two independent Opus judges scored blind packets (A/B randomised per task, seed {MAP["seed"]}); mapping unblinded after both finished.', '',
-         '## Headline', '',
-         f'Figures below cover the {len(summary) - len(pending)} tasks where the two judges agree. The {len(pending)} task(s) where they disagree ({", ".join(sorted(pending)) or "none"}) wait for the user\'s blind review and are masked in this report; their unblinded numbers are in `summary.json` (`all_tasks`) and `mapping.json` — open those only after the review.', '',
-         f'- Judge preference: GLM-5.3 **{outcome["win"]} wins / {outcome["tie"]} ties / {outcome["loss"]} losses** against Flash; two-sided sign test on wins vs losses p = {p_pref:.3f}.',
-         f'- Mean judge score delta (GLM-5.3 − Flash; per task the mean of the 4 dimensions, averaged over both judges): **{statistics.mean(deltas):+.2f}** points on a 0–10 scale over {len(deltas)} tasks; GLM-5.3 higher on {w}, lower on {l}, equal on {len(deltas) - w - l}; two-sided sign test p = {p_delta:.3f}.' if deltas else '- no judge scores',
-         f'- Median per-task delta {statistics.median(deltas):+.2f}. Runs with an empty diff: {noop_txt or "none"}. Without those tasks the mean delta is {statistics.mean(deltas_ex):+.2f} over {len(deltas_ex)} tasks (GLM-5.3 higher on {w_ex}, lower on {l_ex}; sign test p = {sign_test(w_ex, l_ex):.3f}).' if deltas and deltas_ex else '',
-         f'- The two judges gave the same preference on {agree_n} of {len(summary)} tasks.',
-         f'- Cost for all 19 tasks: GLM-5.3 €{usage["glm53"]["cost"]:.2f}, Flash €{usage["flash"]["cost"]:.2f} ({usage["glm53"]["cost"] / max(usage["flash"]["cost"], 1e-9):.1f}×); wall time {usage["glm53"]["wall"] / 3600:.1f} h vs {usage["flash"]["wall"] / 3600:.1f} h.', '']
+         f'19 tasks mined from the user\'s own sessions, each replayed from the commit the accepted change was made against. Both models ran in `pi -p` (Hetzner, `:high` → reasoning_effort max, 65 536 max completion tokens), same prompt, isolated clone, 60 min cap. Two independent Opus judges scored blind packets (A/B randomised per task, seed {MAP["seed"]}); mapping unblinded after both finished. Where the judges split, the user decided blind.', '',
+         '## Headline', '']
+    if pending:
+        L += [f'{len(pending)} judge-split task(s) ({", ".join(sorted(pending))}) still wait for the user\'s blind review and are masked; open `summary.json` and `mapping.json` only after the review.', '']
+    L += [f'- **All {len(decided)} decided tasks** ({len(agreed)} where both judges agree + {len(user_decided)} judge-split task(s) decided by the user\'s blind review: {", ".join(user_decided) or "none"}): GLM-5.3 **{outcome_dec["win"]} wins / {outcome_dec["tie"]} ties / {outcome_dec["loss"]} losses** against Flash; two-sided sign test on wins vs losses p = {p_dec:.3f}.',
+          f'- **{len(agreed)} judge-agreed tasks only:** GLM-5.3 {outcome["win"]} wins / {outcome["tie"]} ties / {outcome["loss"]} losses; sign test p = {p_pref:.3f}.',
+          f'- Score delta (GLM-5.3 − Flash; per task the mean of the 4 dimensions, averaged over both judges), over the {len(deltas)} judge-agreed tasks only, because a user verdict has no 0–10 score: mean **{statistics.mean(deltas):+.2f}**, median {statistics.median(deltas):+.2f}; GLM-5.3 higher on {w}, lower on {l}, equal on {len(deltas) - w - l}; two-sided sign test p = {p_delta:.3f}. Runs with an empty diff among them: {", ".join(noop) or "none"}.' if deltas else '- no judge scores',
+          f'- The two judges gave the same preference on {agree_n} of {len(summary)} tasks.',
+          f'- Cost for all 19 tasks: GLM-5.3 €{usage["glm53"]["cost"]:.2f}, Flash €{usage["flash"]["cost"]:.2f} ({usage["glm53"]["cost"] / max(usage["flash"]["cost"], 1e-9):.1f}×); wall time {usage["glm53"]["wall"] / 3600:.1f} h vs {usage["flash"]["wall"] / 3600:.1f} h.', '']
     L += ['## Per task', '',
-          '| task | kind | A = | checks GLM-5.3 | checks Flash | J1 A/B | J2 A/B | J1 pref | J2 pref | agree | outcome for GLM-5.3 | Δ score |',
+          '| task | kind | A = | checks GLM-5.3 | checks Flash | J1 A/B | J2 A/B | J1 pref | J2 pref | decided by | outcome for GLM-5.3 | Δ score |',
           '|---|---|---|---|---|---|---|---|---|---|---|---|']
     for t, amap, per, prefs, unbl, res, agree, d in rows:
         task = t['id']; js = [load(R / task / 'judge' / f'judge{i}.json') for i in (1, 2)]
         if task in pending:
-            L.append(f'| {task} | {t["kind"]} | hidden | see packet | see packet | — | — | {prefs[0]} | {prefs[1]} | **no** | pending user review | — |')
+            L.append(f'| {task} | {t["kind"]} | hidden | see packet | see packet | — | — | {prefs[0]} | {prefs[1]} | judges split | pending user review | — |')
             continue
         sc = lambda j: f'{statistics.mean(j["A"][x] for x in DIMS):.1f}/{statistics.mean(j["B"][x] for x in DIMS):.1f}' if j else '—'
         def ck(m):
             s = fmtc(per[m]['checks'])
             if per[m]['regressions']: s += ' (regr: ' + ', '.join(per[m]['regressions'][:4]) + ')'
             return s
-        L.append(f'| {task} | {t["kind"]} | {NAME[amap["A"]]} | {ck("glm53")} | {ck("flash")} | {sc(js[0])} | {sc(js[1])} | {prefs[0]} | {prefs[1]} | {"yes" if agree else "**no**"} | {res} | {d:+.2f} |' if d is not None else
-                 f'| {task} | {t["kind"]} | {NAME[amap["A"]]} | {ck("glm53")} | {ck("flash")} | {sc(js[0])} | {sc(js[1])} | {prefs[0]} | {prefs[1]} | {agree} | {res} | — |')
+        if agree:
+            by, ds = 'judges agree', (f'{d:+.2f}' if d is not None else '—')
+        else:
+            by = f'**user: {summary[task]["user_verdict"]}** (judges split)'
+            ds = f'({d:+.2f}, judges; not in mean)' if d is not None else '—'
+        L.append(f'| {task} | {t["kind"]} | {NAME[amap["A"]]} | {ck("glm53")} | {ck("flash")} | {sc(js[0])} | {sc(js[1])} | {prefs[0]} | {prefs[1]} | {by} | {res} | {ds} |')
     L += ['', 'Checks: ✓/✗ per automatic check after the run; "regr" lists checks or stages that pass at the start commit and fail after the run. Judge scores are the mean of correctness, completeness, scope discipline and code quality (0–10). Per-task baselines and reference results are in `<task>/verify/`; judge reasons in `<task>/judge/judge{1,2}.json`.', '']
     L += ['## Verification pass rates', '', '| model | checks passed | tasks with all checks passing | tasks with a regression vs baseline |', '|---|---|---|---|']
     for m in PRICE:
@@ -151,13 +165,19 @@ def main():
             x = per[m]; u = x['usage'] or {}
             c = cost(m, {k: u.get(k, 0) for k in ('input', 'cacheRead', 'output')}) if u else 0
             L.append(f'| {t["id"]} | {NAME[m]} | {x["state"]} | {x["attempts"]} | {(x["wall_s"] or 0) / 60:.1f} min | {x["tool_calls"]} | {u.get("input", 0):,} | {u.get("cacheRead", 0):,} | {u.get("output", 0):,} | {c:.3f} |')
-    L += ['', '## Judges disagree — for the user\'s blind review', '']
+    L += ['', '## Judges split — user\'s blind review', '']
     if disagree:
-        L.append('Blind packets (A/B only, no model names, timings or token counts) are in `user-review/<task>.md`; the two judges\' scores and reasons are in `user-review/<task>-judges.md` (read them after forming your own view). Do not open `mapping.json`, `<task>/mapping.json` or `summary.json` before reviewing.')
+        L.append('Blind packets (A/B only, no model names, timings or token counts) are in `user-review/<task>.md`; the judges\' scores and reasons in `user-review/<task>-judges.md`. The user\'s verdict uses the A/B labels of those packets.')
         L.append('')
         (R / 'user-review').mkdir(exist_ok=True)
         for task, prefs, kind in disagree:
-            L.append(f'- **{task}**: judge 1 prefers {prefs[0]}, judge 2 prefers {prefs[1]} ({kind})')
+            s = summary[task]
+            if task in pending:
+                L.append(f'- **{task}**: judge 1 prefers {prefs[0]}, judge 2 prefers {prefs[1]} ({kind}); pending the user\'s review')
+            else:
+                who = lambda p: 'tie' if p == 'tie' else NAME[s['mapping'][p]]
+                L.append(f'- **{task}**: judge 1 prefers {prefs[0]} ({who(prefs[0])}), judge 2 prefers {prefs[1]} ({who(prefs[1])}) ({kind}); '
+                         f'**user verdict {s["user_verdict"]} = {who(s["user_verdict"])}** (A = {NAME[s["mapping"]["A"]]}, B = {NAME[s["mapping"]["B"]]}) → {s["result"]} for GLM-5.3')
             packet = (R / task / 'judge' / 'packet.md').read_text()
             head = (f'# Blind review: {task}\n\nThe two judges disagree on this task. Read the request, the acceptance notes, the verification table, '
                     'the reference and both candidates, then record A, B or tie with a short reason. A and B are the two models in a fixed, '
@@ -172,8 +192,11 @@ def main():
         L.append('None.')
     L += ['', '## Method notes and caveats', ''] + [f'- {x}' for x in CAVEATS]
     (R / 'REPORT.md').write_text('\n'.join(L) + '\n')
-    print('\n'.join(L[:14]))
+    print('\n'.join(L[:16]))
     return disagree
+
+# The user's blind verdicts on judge-split tasks, in the A/B labels of user-review/<task>.md.
+USER_VERDICTS = {'D290': 'A', 'D496': 'B'}
 
 CAVEATS = [
     'Sandbox: per task × model a `git clone --bare --no-hardlinks` of the local repo plus a worktree on a single branch `main` at the start commit (the workspace policy here blocks `git checkout` in a plain clone; the worktree is equivalent). No remote, no other refs, unreachable objects pruned, so the accepted commit was not readable. Each run had its own throwaway HOME (pi config through `--agent-dir`), an environment without GitHub, Vault, AWS, Hetzner Cloud or kube credentials, and stubs that refuse `ssh`, `scp`, `sftp`, `gh`, `hcloud` and `vault`. A scan of every tool call found no access to another clone, the reference or `/home/lars/source`.',

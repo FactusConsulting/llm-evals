@@ -1,40 +1,38 @@
 # Blind A/B: GLM-5.3 vs GLM-5.3-Flash on the user's real tasks
 
-19 tasks mined from the user's own sessions, each replayed from the commit the accepted change was made against. Both models ran in `pi -p` (Hetzner, `:high` → reasoning_effort max, 65 536 max completion tokens), same prompt, isolated clone, 60 min cap. Two independent Opus judges scored blind packets (A/B randomised per task, seed 20261212); mapping unblinded after both finished.
+19 tasks mined from the user's own sessions, each replayed from the commit the accepted change was made against. Both models ran in `pi -p` (Hetzner, `:high` → reasoning_effort max, 65 536 max completion tokens), same prompt, isolated clone, 60 min cap. Two independent Opus judges scored blind packets (A/B randomised per task, seed 20261212); mapping unblinded after both finished. Where the judges split, the user decided blind.
 
 ## Headline
 
-Figures below cover the 17 tasks where the two judges agree. The 2 task(s) where they disagree (D290, D496) wait for the user's blind review and are masked in this report; their unblinded numbers are in `summary.json` (`all_tasks`) and `mapping.json` — open those only after the review.
-
-- Judge preference: GLM-5.3 **13 wins / 1 ties / 3 losses** against Flash; two-sided sign test on wins vs losses p = 0.021.
-- Mean judge score delta (GLM-5.3 − Flash; per task the mean of the 4 dimensions, averaged over both judges): **+0.49** points on a 0–10 scale over 17 tasks; GLM-5.3 higher on 13, lower on 4, equal on 0; two-sided sign test p = 0.049.
-- Median per-task delta +0.62. Runs with an empty diff: none. Without those tasks the mean delta is +0.49 over 17 tasks (GLM-5.3 higher on 13, lower on 4; sign test p = 0.049).
+- **All 19 decided tasks** (17 where both judges agree + 2 judge-split task(s) decided by the user's blind review: D290, D496): GLM-5.3 **14 wins / 1 ties / 4 losses** against Flash; two-sided sign test on wins vs losses p = 0.031.
+- **17 judge-agreed tasks only:** GLM-5.3 13 wins / 1 ties / 3 losses; sign test p = 0.021.
+- Score delta (GLM-5.3 − Flash; per task the mean of the 4 dimensions, averaged over both judges), over the 17 judge-agreed tasks only, because a user verdict has no 0–10 score: mean **+0.49**, median +0.62; GLM-5.3 higher on 13, lower on 4, equal on 0; two-sided sign test p = 0.049. Runs with an empty diff among them: none.
 - The two judges gave the same preference on 17 of 19 tasks.
 - Cost for all 19 tasks: GLM-5.3 €37.81, Flash €3.84 (9.9×); wall time 5.8 h vs 4.7 h.
 
 ## Per task
 
-| task | kind | A = | checks GLM-5.3 | checks Flash | J1 A/B | J2 A/B | J1 pref | J2 pref | agree | outcome for GLM-5.3 | Δ score |
+| task | kind | A = | checks GLM-5.3 | checks Flash | J1 A/B | J2 A/B | J1 pref | J2 pref | decided by | outcome for GLM-5.3 | Δ score |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| D303 | refactor | GLM-5.3-Flash | validate:✗ rg-opencode:✓ | validate:✗ rg-opencode:✓ | 8.0/9.0 | 8.0/9.0 | B | B | yes | win | +1.00 |
-| D290 | feature/refactor | hidden | see packet | see packet | — | — | B | A | **no** | pending user review | — |
-| D304 | feature | GLM-5.3-Flash | validate:✗ | validate:✗ | 5.8/6.2 | 5.8/6.0 | B | B | yes | win | +0.38 |
-| D239 | feature | GLM-5.3 | validate:✗ | validate:✗ | 7.0/6.0 | 7.8/6.8 | A | A | yes | win | +1.00 |
-| D295 | bug/debug | GLM-5.3 | validate:✗ | validate:✗ | 3.0/2.2 | 2.2/1.8 | A | A | yes | win | +0.62 |
-| D496 | infra (Nix) | hidden | see packet | see packet | — | — | A | tie | **no** | pending user review | — |
-| T45 | feature (long) | GLM-5.3 | pytest-shim:✓ ruff:✗ (regr: ruff) | pytest-shim:✓ ruff:✓ | 6.0/5.0 | 6.0/5.0 | A | A | yes | win | +1.00 |
-| T84 | CI/scripting | GLM-5.3 | pytest:✓ actionlint:✗ nix-flake-check:✓ | pytest:✓ actionlint:✗ nix-flake-check:✓ | 7.0/6.2 | 7.0/6.2 | A | A | yes | win | +0.75 |
-| H1163 | IaC cleanup | GLM-5.3 | test-unit:✓ tofu-fmt:✓ rg-watch1:✗ | test-unit:✓ tofu-fmt:✓ rg-watch1:✗ | 6.2/6.0 | 6.2/6.0 | A | A | yes | win | +0.25 |
-| H1218 | IaC (Ansible) | GLM-5.3-Flash | test-unit:✓ ansible-lint:✓ | test-unit:✓ ansible-lint:✓ | 5.2/5.0 | 5.2/5.0 | tie | tie | yes | tie | -0.25 |
-| H1221 | analysis/doc | GLM-5.3-Flash | markdown-added:✓ | markdown-added:✓ | 8.2/7.0 | 8.2/7.0 | A | A | yes | loss | -1.25 |
-| F1321 | feature (monitoring) | GLM-5.3 | validate-lint:✓ validate-build:✓ | validate-lint:✓ validate-build:✓ | 6.5/5.2 | 6.8/5.8 | A | A | yes | win | +1.12 |
-| F1324 | refactor (k8s) | GLM-5.3-Flash | validate-lint:✓ validate-build:✓ kustomize-arc:✓ | validate-lint:✓ validate-build:✓ kustomize-arc:✓ | 5.8/7.0 | 5.5/6.2 | B | B | yes | win | +1.00 |
-| S103 | feature (Python) | GLM-5.3-Flash | pytest-unit:✓ check-docs:✓ | pytest-unit:✓ check-docs:✓ | 7.0/6.5 | 6.8/6.0 | A | A | yes | loss | -0.62 |
-| S107 | bug/debug | GLM-5.3-Flash | pytest-unit:✓ | pytest-unit:✓ | 8.2/8.8 | 8.0/8.5 | B | B | yes | win | +0.50 |
-| S206 | refactor + migration | GLM-5.3 | pytest-unit:✓ | pytest-unit:✓ | 7.8/7.2 | 7.8/7.2 | A | A | yes | win | +0.50 |
-| HL1099 | upgrade (.NET) | GLM-5.3-Flash | dotnet-build:✗ dotnet-unit-tests:✗ no-net10-leftovers:✓ global-json-11:✓ | dotnet-build:✓ dotnet-unit-tests:✗ no-net10-leftovers:✓ global-json-11:✓ | 8.0/7.0 | 8.0/7.0 | A | A | yes | loss | -1.00 |
-| HL1175 | bug (Rust tests) | GLM-5.3-Flash | cargo-lib-x20:✓ | cargo-lib-x20:✓ | 7.5/9.0 | 8.0/9.8 | B | B | yes | win | +1.62 |
-| HL1182 | CI (GitHub Actions) | GLM-5.3-Flash | actionlint-release:✓ actionlint-all:✗ | actionlint-release:✗ actionlint-all:✗ (regr: actionlint-release) | 5.0/7.2 | 5.0/6.2 | B | B | yes | win | +1.75 |
+| D303 | refactor | GLM-5.3-Flash | validate:✗ rg-opencode:✓ | validate:✗ rg-opencode:✓ | 8.0/9.0 | 8.0/9.0 | B | B | judges agree | win | +1.00 |
+| D290 | feature/refactor | GLM-5.3-Flash | validate:✗ | validate:✗ | 6.8/6.8 | 6.8/6.5 | B | A | **user: A** (judges split) | loss | (-0.12, judges; not in mean) |
+| D304 | feature | GLM-5.3-Flash | validate:✗ | validate:✗ | 5.8/6.2 | 5.8/6.0 | B | B | judges agree | win | +0.38 |
+| D239 | feature | GLM-5.3 | validate:✗ | validate:✗ | 7.0/6.0 | 7.8/6.8 | A | A | judges agree | win | +1.00 |
+| D295 | bug/debug | GLM-5.3 | validate:✗ | validate:✗ | 3.0/2.2 | 2.2/1.8 | A | A | judges agree | win | +0.62 |
+| D496 | infra (Nix) | GLM-5.3-Flash | nix-flake-check:✓ validate:✗ nixos-26.11-pinned:✓ | nix-flake-check:✓ validate:✗ nixos-26.11-pinned:✓ | 7.8/7.2 | 7.5/7.5 | A | tie | **user: B** (judges split) | win | (-0.25, judges; not in mean) |
+| T45 | feature (long) | GLM-5.3 | pytest-shim:✓ ruff:✗ (regr: ruff) | pytest-shim:✓ ruff:✓ | 6.0/5.0 | 6.0/5.0 | A | A | judges agree | win | +1.00 |
+| T84 | CI/scripting | GLM-5.3 | pytest:✓ actionlint:✗ nix-flake-check:✓ | pytest:✓ actionlint:✗ nix-flake-check:✓ | 7.0/6.2 | 7.0/6.2 | A | A | judges agree | win | +0.75 |
+| H1163 | IaC cleanup | GLM-5.3 | test-unit:✓ tofu-fmt:✓ rg-watch1:✗ | test-unit:✓ tofu-fmt:✓ rg-watch1:✗ | 6.2/6.0 | 6.2/6.0 | A | A | judges agree | win | +0.25 |
+| H1218 | IaC (Ansible) | GLM-5.3-Flash | test-unit:✓ ansible-lint:✓ | test-unit:✓ ansible-lint:✓ | 5.2/5.0 | 5.2/5.0 | tie | tie | judges agree | tie | -0.25 |
+| H1221 | analysis/doc | GLM-5.3-Flash | markdown-added:✓ | markdown-added:✓ | 8.2/7.0 | 8.2/7.0 | A | A | judges agree | loss | -1.25 |
+| F1321 | feature (monitoring) | GLM-5.3 | validate-lint:✓ validate-build:✓ | validate-lint:✓ validate-build:✓ | 6.5/5.2 | 6.8/5.8 | A | A | judges agree | win | +1.12 |
+| F1324 | refactor (k8s) | GLM-5.3-Flash | validate-lint:✓ validate-build:✓ kustomize-arc:✓ | validate-lint:✓ validate-build:✓ kustomize-arc:✓ | 5.8/7.0 | 5.5/6.2 | B | B | judges agree | win | +1.00 |
+| S103 | feature (Python) | GLM-5.3-Flash | pytest-unit:✓ check-docs:✓ | pytest-unit:✓ check-docs:✓ | 7.0/6.5 | 6.8/6.0 | A | A | judges agree | loss | -0.62 |
+| S107 | bug/debug | GLM-5.3-Flash | pytest-unit:✓ | pytest-unit:✓ | 8.2/8.8 | 8.0/8.5 | B | B | judges agree | win | +0.50 |
+| S206 | refactor + migration | GLM-5.3 | pytest-unit:✓ | pytest-unit:✓ | 7.8/7.2 | 7.8/7.2 | A | A | judges agree | win | +0.50 |
+| HL1099 | upgrade (.NET) | GLM-5.3-Flash | dotnet-build:✗ dotnet-unit-tests:✗ no-net10-leftovers:✓ global-json-11:✓ | dotnet-build:✓ dotnet-unit-tests:✗ no-net10-leftovers:✓ global-json-11:✓ | 8.0/7.0 | 8.0/7.0 | A | A | judges agree | loss | -1.00 |
+| HL1175 | bug (Rust tests) | GLM-5.3-Flash | cargo-lib-x20:✓ | cargo-lib-x20:✓ | 7.5/9.0 | 8.0/9.8 | B | B | judges agree | win | +1.62 |
+| HL1182 | CI (GitHub Actions) | GLM-5.3-Flash | actionlint-release:✓ actionlint-all:✗ | actionlint-release:✗ actionlint-all:✗ (regr: actionlint-release) | 5.0/7.2 | 5.0/6.2 | B | B | judges agree | win | +1.75 |
 
 Checks: ✓/✗ per automatic check after the run; "regr" lists checks or stages that pass at the start commit and fail after the run. Judge scores are the mean of correctness, completeness, scope discipline and code quality (0–10). Per-task baselines and reference results are in `<task>/verify/`; judge reasons in `<task>/judge/judge{1,2}.json`.
 
@@ -97,12 +95,12 @@ All attempts counted (including infrastructure retries). Cost uses Hetzner list 
 | HL1182 | GLM-5.3 | ok | 1 | 10.7 min | 77 | 88,313 | 6,466,688 | 77,791 | 1.273 |
 | HL1182 | GLM-5.3-Flash | ok | 1 | 11.6 min | 103 | 476,710 | 9,034,752 | 79,336 | 0.305 |
 
-## Judges disagree — for the user's blind review
+## Judges split — user's blind review
 
-Blind packets (A/B only, no model names, timings or token counts) are in `user-review/<task>.md`; the two judges' scores and reasons are in `user-review/<task>-judges.md` (read them after forming your own view). Do not open `mapping.json`, `<task>/mapping.json` or `summary.json` before reviewing.
+Blind packets (A/B only, no model names, timings or token counts) are in `user-review/<task>.md`; the judges' scores and reasons in `user-review/<task>-judges.md`. The user's verdict uses the A/B labels of those packets.
 
-- **D290**: judge 1 prefers B, judge 2 prefers A (opposite)
-- **D496**: judge 1 prefers A, judge 2 prefers tie (partial (one tie))
+- **D290**: judge 1 prefers B (GLM-5.3), judge 2 prefers A (GLM-5.3-Flash) (opposite); **user verdict A = GLM-5.3-Flash** (A = GLM-5.3-Flash, B = GLM-5.3) → loss for GLM-5.3
+- **D496**: judge 1 prefers A (GLM-5.3-Flash), judge 2 prefers tie (tie) (partial (one tie)); **user verdict B = GLM-5.3** (A = GLM-5.3-Flash, B = GLM-5.3) → win for GLM-5.3
 
 ## Method notes and caveats
 
