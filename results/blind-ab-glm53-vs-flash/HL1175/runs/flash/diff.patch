@@ -1,0 +1,138 @@
+diff --git a/src/HotLaps.Api.Rust/src/lib.rs b/src/HotLaps.Api.Rust/src/lib.rs
+index de9101e..a1a615d 100644
+--- a/src/HotLaps.Api.Rust/src/lib.rs
++++ b/src/HotLaps.Api.Rust/src/lib.rs
+@@ -59,10 +59,41 @@ fn format_error_chain(error: &anyhow::Error) -> String {
+ mod tests {
+     use super::*;
+     use std::env;
+-    use std::sync::Once;
++    use std::sync::{Mutex, Once};
+ 
+     static INIT: Once = Once::new();
+ 
++    // The tests below mutate process-wide environment (DATABASE_URL), which
++    // cargo runs concurrently in one process — a set_var landing between
++    // another test's remove_var and its assertion made them fail
++    // intermittently in CI. Same pattern as audience_tests in src/auth.rs.
++    static ENV_LOCK: Mutex<()> = Mutex::new(());
++
++    /// Run `f` with the given variables set (or removed on `None`), restoring
++    /// each variable's previous value afterwards. Serializes env access with
++    /// every other test in this module.
++    fn with_env<T>(vars: &[(&str, Option<&str>)], f: impl FnOnce() -> T) -> T {
++        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
++        let previous: Vec<(String, Option<String>)> = vars
++            .iter()
++            .map(|(k, _)| ((*k).to_string(), std::env::var(k).ok()))
++            .collect();
++        for (k, v) in vars {
++            match v {
++                Some(value) => unsafe { std::env::set_var(k, value) },
++                None => unsafe { std::env::remove_var(k) },
++            }
++        }
++        let result = f();
++        for (k, v) in previous {
++            match v {
++                Some(value) => unsafe { std::env::set_var(&k, value) },
++                None => unsafe { std::env::remove_var(&k) },
++            }
++        }
++        result
++    }
++
+     fn init_test_logging() {
+         INIT.call_once(|| {
+             tracing_subscriber::fmt().with_test_writer().init();
+@@ -73,24 +104,27 @@ mod tests {
+     fn test_environment_variable_scanning() {
+         init_test_logging();
+ 
+-        // Set up test environment variables
+-        env::set_var("TEST_VAR_1", "test_value_1");
+-        env::set_var("TEST_VAR_2", "test_value_2");
+-        env::set_var("DATABASE_URL", "postgres://test:test@localhost/test");
+-
+-        let vars: Vec<(String, String)> = env::vars()
+-            .filter(|(key, _)| key.starts_with("TEST_") || key == "DATABASE_URL")
+-            .collect();
+-
+-        assert!(!vars.is_empty());
+-        assert!(vars
+-            .iter()
+-            .any(|(k, v)| k == "TEST_VAR_1" && v == "test_value_1"));
+-        assert!(vars.iter().any(|(k, _v)| k == "DATABASE_URL"));
+-
+-        // Clean up
+-        env::remove_var("TEST_VAR_1");
+-        env::remove_var("TEST_VAR_2");
++        // Set up test environment variables. with_env restores every one of
++        // them afterwards — this test used to leak DATABASE_URL, which then
++        // raced test_startup_validation's expectation of a missing variable.
++        with_env(
++            &[
++                ("TEST_VAR_1", Some("test_value_1")),
++                ("TEST_VAR_2", Some("test_value_2")),
++                ("DATABASE_URL", Some("postgres://test:test@localhost/test")),
++            ],
++            || {
++                let vars: Vec<(String, String)> = env::vars()
++                    .filter(|(key, _)| key.starts_with("TEST_") || key == "DATABASE_URL")
++                    .collect();
++
++                assert!(!vars.is_empty());
++                assert!(vars
++                    .iter()
++                    .any(|(k, v)| k == "TEST_VAR_1" && v == "test_value_1"));
++                assert!(vars.iter().any(|(k, _v)| k == "DATABASE_URL"));
++            },
++        );
+     }
+ 
+     #[test]
+@@ -128,27 +162,25 @@ mod tests {
+     #[test]
+     fn test_startup_validation() {
+         // Test basic environment variable handling without complex validation
+-        // that might cause issues in CI
+-
+-        // Save original value
+-        let original_db_url = std::env::var("DATABASE_URL").ok();
+-
+-        // Test missing DATABASE_URL
+-        env::remove_var("DATABASE_URL");
+-        let result = validate_startup_requirements();
+-        assert!(result.is_err());
++        // that might cause issues in CI.
++
++        // Test missing DATABASE_URL. with_env removes the variable for the
++        // body and restores what was there before — and holds ENV_LOCK, so
++        // test_environment_variable_scanning cannot set it back between the
++        // removal and the assertion (the CI race).
++        with_env(&[("DATABASE_URL", None)], || {
++            let result = validate_startup_requirements();
++            assert!(result.is_err());
++        });
+ 
+         // Test with valid environment
+-        env::set_var("DATABASE_URL", "postgres://test:test@localhost/test");
+-        let result = validate_startup_requirements();
+-        assert!(result.is_ok());
+-
+-        // Restore original value if it existed
+-        if let Some(original) = original_db_url {
+-            env::set_var("DATABASE_URL", original);
+-        } else {
+-            env::remove_var("DATABASE_URL");
+-        }
++        with_env(
++            &[("DATABASE_URL", Some("postgres://test:test@localhost/test"))],
++            || {
++                let result = validate_startup_requirements();
++                assert!(result.is_ok());
++            },
++        );
+     }
+ 
+     #[test]

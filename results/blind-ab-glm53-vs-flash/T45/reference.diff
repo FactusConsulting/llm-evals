@@ -1,0 +1,1930 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index 4c08c85..1dff401 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -38,18 +38,24 @@ with distinct hostnames, because Windows and WSL2 keep separate AI-CLI logs.
+    project (org `factus-consulting`); the user supplies them — never commit them.
+ 3. **Verify + backfill**:
+    ```
+-   token-usage --dry-run          # prints the batch, sends nothing
++   token-usage --dry-run          # prints what would be sent, sends nothing
+    token-usage --since-days 300   # one-off backfill of all local history
+    ```
+ 4. **Confirm the timer** is enabled (`TokenUsageCcusageShip` is `Ready`, or
+    `brew services list` shows it started). It re-ships the rolling
+-   `CCUSAGE_SINCE_DAYS` window hourly, so an offline machine backfills on
+-   reconnect.
++   `CCUSAGE_SINCE_DAYS` window hourly against what Langfuse holds, so an
++   offline machine backfills on reconnect.
+ 
+ Cost/accounting is entirely Langfuse-side — the shim only ships raw token
+-counts. See `docs/cost-and-tokens.md`. Note: re-importing cannot *remove* a tag
+-(Langfuse merges tags on re-ingest); changing the data model needs a deep wipe
+-of Langfuse first, not just a re-import.
++counts. See `docs/cost-and-tokens.md`. Langfuse v4 never updates a stored
++record: re-sending an id adds a second row that every sum counts. The shim
++therefore ships only the difference against what Langfuse holds, and changing
++what is already stored (tags, usage keys) means `token-usage --reship`, which
++deletes and re-sends.
++
++Langfuse upgrades: run `token-usage --self-test` afterwards. The OTel attribute
++names the shim sends are Langfuse's to change, and a renamed one is dropped
++silently.
+ 
+ ## What lives here vs. what does NOT
+ 
+@@ -89,8 +95,10 @@ and version bumps; everything else goes through review.
+ 
+ The shim has `pytest` coverage in `shim/test_ccusage_ship.py` (run with the
+ install's venv python, or any Python with `requests`), wired into CI via
+-`.github/workflows/test.yml`. It guards the Langfuse batch format —
+-`usageDetails`/no-`costDetails`, ids, native fields, and `_project_label`. The
++`.github/workflows/test.yml`. It guards the span attributes —
++`usageDetails`/no cost, ids, native fields, `_project_label` — and the
++comparison with what Langfuse holds (only the difference ships, legacy and
++duplicate rows count once). The
+ installers have no automated tests yet; validate those manually on each target
+ OS before merging.
+ 
+diff --git a/README.md b/README.md
+index 3b2613c..16e9eac 100644
+--- a/README.md
++++ b/README.md
+@@ -42,8 +42,9 @@ CCUSAGE_SOURCES=claude,codex,openclaw
+ Check it, then backfill history if you want:
+ 
+ ```bash
+-token-usage --dry-run            # print the batch, don't send
+-token-usage --since-days 300     # one-off 300-day backfill
++token-usage --dry-run            # print what would be sent, change nothing
++token-usage --since-days 300     # one-off 300-day backfill (ships only what is missing)
++token-usage --self-test          # round-trip a canary; run after a Langfuse upgrade
+ ```
+ 
+ ## Docs
+@@ -51,7 +52,7 @@ token-usage --since-days 300     # one-off 300-day backfill
+ - **[Setup & scheduling](docs/setup.md)** — per-platform install, the `.env`,
+   the timer, backfills, and the Windows + WSL2 two-install pattern.
+ - **[Cost & tokens](docs/cost-and-tokens.md)** — how Langfuse computes cost,
+-  cache-token pricing, per-source model naming, idempotency.
++  cache-token pricing, per-source model naming, why nothing is sent twice.
+ - **[Design & rationale](docs/design.md)** — architecture, data model, why
+   Langfuse, repo layout.
+ 
+diff --git a/docs/cost-and-tokens.md b/docs/cost-and-tokens.md
+index 293a84b..e385305 100644
+--- a/docs/cost-and-tokens.md
++++ b/docs/cost-and-tokens.md
+@@ -29,28 +29,55 @@ What that means for the numbers on the dashboard:
+ By default the shim ships at **session** granularity. For each ccusage session
+ it emits:
+ 
+-- **one trace** — id `ccusage-<host>-<source>-sess-<sessionId>`, mapped onto
++- **one trace** — its OTel trace id is derived from the key
++  `ccusage-<host>-<source>-sess-<sessionId>`, and it is mapped onto
+   Langfuse's first-class fields: `userId` = `<host>`, `sessionId` =
+   `<sessionId>`, name = `ccusage:<source>`. The only tag is
+   `project:<basename>` — a machine-independent label, so the same project
+   unifies across machines; the full path stays in `metadata`.
+-- **one generation per model** — id `<trace-id>-gen-<model>`, carrying that
+-  model's token counts in Langfuse v3 **`usageDetails`**.
++- **generations per model**, carrying that model's token counts in
++  **`usageDetails`**. On Langfuse v4 user, session, trace name, tags and
++  metadata are set on every generation, not only on the trace: v4 queries
++  observations directly.
+ 
+ `<host>` is `TOKEN_USAGE_HOSTNAME` (or `socket.gethostname()`), `<source>` is a
+ ccusage source (claude, codex, …), `<model>` is the real model name. Set
+ `CCUSAGE_GRANULARITY=daily` for one trace per calendar day instead
+ (`ccusage-<host>-<source>-<date>`, no sessionId/project).
+ 
+-Because the ids are **deterministic** (no timestamp), Langfuse **upserts** on
+-re-send: the hourly timer re-shipping the same sessions never duplicates, it
+-just refreshes the same records.
+-
+-> Re-tagging caveat: Langfuse is event-sourced (every event is a blob in its
+-> MinIO store) and **merges** trace tags across re-ingests of the same id.
+-> Re-importing therefore cannot *remove* an old tag — changing the tag scheme
+-> needs a deep wipe (empty the MinIO bucket + truncate ClickHouse) first. This
+-> only bites when you change the data model, never during normal imports.
++### Nothing is ever sent twice
++
++Langfuse v4 stores observations append-only. A record re-sent with the same id
++is not an update but a second row, and every sum counts both — so the v3-era
++upsert (re-sending each session's running total every hour) would double the
++numbers. Each run instead asks Langfuse what it holds for this host
++(Observations API v2), compares that with what ccusage reports now, and ships
++only the difference per session and model as one more generation in the same
++trace, dated from where the last one ended. A session used over three days is
++therefore several generations whose tokens add up to ccusage's totals.
++
++Langfuse is the only state. A wider window, a reinstall, or a second machine
++backfilling never duplicates: whatever Langfuse already holds is subtracted
++first. A per-user lock keeps two runs on one machine from shipping the same gap.
++
++What cannot be expressed as an addition — Langfuse holding more than ccusage
++reports, or data shipped with a wrong usage key or price — needs `--reship`: it
++deletes the traces of every session in the window that ccusage still has, waits
++until Langfuse confirms the deletion, and ships those sessions in full.
++Sessions no longer in the local logs are never deleted.
++
++### Traces from the pre-v4 shim
++
++Earlier versions wrote through the legacy ingestion API, under readable trace
++ids (`ccusage-…`). Langfuse's dual write copies those into the v4 tables
++incompletely (most rows lose their user, session and name), so the comparison
++ignores them. Instead, every run first moves its host's legacy traces over:
++reads them from the v3 API, ships what the v4 data does not hold yet as OTel
++generations, waits until Langfuse returns them, then deletes the legacy traces.
++This needs the v3 API, which exists only while the server runs the `dual` (or
++`legacy`) write mode — so every machine must have run this version once before
++the server is switched to `events_only`. A machine that no longer runs
++token-usage is moved with `token-usage --migrate-host <host>` from any machine.
+ 
+ ## Cost is computed by Langfuse, not ccusage
+ 
+@@ -72,8 +99,8 @@ Why let Langfuse price instead of forwarding ccusage's cost:
+ 
+ Trade-off to be aware of: a price that is **missing at ingestion** yields `0`,
+ and adding it later does **not** retroactively recompute stored observations —
+-re-ship those days (idempotent) to apply the new price. The rolling hourly
+-window self-heals recent days.
++re-ship those sessions with `token-usage --reship --since …` to apply the new
++price.
+ 
+ ## Token caching is input-side
+ 
+@@ -146,5 +173,6 @@ is genuinely distinct, not duplicated — provided WSL2's ccusage reads its own
+ `CCUSAGE_SINCE_DAYS` controls how many days back each run ships (default 14).
+ For a one-off backfill use the flag: `token-usage --since-days 300` (or
+ `--since 2026-01-01`). ccusage only has whatever history is in the machine's
+-local logs, so a wide window just ships everything available; missing days
+-simply ship `0`. Re-running is safe (idempotent, see above).
++local logs, so a wide window just ships everything available that Langfuse
++does not hold yet. Re-running is safe: only the difference is ever shipped (see
++above).
+diff --git a/docs/design.md b/docs/design.md
+index 5f2428b..dc1cb41 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -7,15 +7,16 @@
+ [PC B — WSL2]        ccusage daily        ┌─────────────────────────┐
+ [PC C — Ubuntu]      --json --since=…     │  Langfuse               │
+        │                                  │  (HelmRelease in        │
+-       │  HTTPS POST                      │   flux-home repo)       │
+-       │  /api/public/ingestion           │                         │
++       │  OTLP/HTTP JSON                  │   flux-home repo)       │
++       │  /api/public/otel/v1/traces      │                         │
+        └──────────►  langfuse.lwa.dk ────► │  Postgres + ClickHouse  │
+                      (or langfuse.factus.dk) │  + MinIO + Redis      │
+                                           └─────────────────────────┘
+ ```
+ 
+-Each machine runs `ccusage` locally to read its own AI-tool session logs and
+-POSTs the aggregated daily numbers to Langfuse. Nothing leaves the machine
++Each machine runs `ccusage` locally to read its own AI-tool session logs, asks
++Langfuse (Observations API v2) what it already holds for the machine, and
++sends the difference as OpenTelemetry spans. Nothing leaves the machine
+ except the daily token/cost aggregates.
+ 
+ ## Data model
+@@ -29,11 +30,13 @@ per-request data). By default the shim maps each ccusage **session** to:
+   session (Sessions view), `name` = `ccusage:<source>`. The only tag is the
+   project (a machine-independent basename, so the same project unifies across
+   machines); the full project path stays in metadata.
+-- **one generation per model**, carrying token counts in Langfuse v3
+-  `usageDetails` (input / output / cache-creation / cache-read).
++- **generations per model**, carrying token counts in `usageDetails`
++  (input / output / cache-creation / cache-read). Each run adds one for
++  whatever the session gained since the last.
+ 
+ Cost is left to Langfuse to compute from those token counts × its dated model
+-pricing. Ids are deterministic, so re-running upserts instead of duplicating.
++pricing. Langfuse v4 never updates a record, so nothing is re-sent: each run
++ships only what Langfuse does not hold yet.
+ `CCUSAGE_GRANULARITY=daily` switches to one trace per calendar day instead. The
+ full details — cache-token pricing, per-source model naming, multi-machine
+ hostnames — are in [cost-and-tokens.md](cost-and-tokens.md).
+@@ -57,8 +60,8 @@ half-empty observation per day per source.
+ 
+ | Path | Purpose |
+ | :--- | :--- |
+-| `shim/ccusage-ship.py` | The shim. Reads `ccusage <source> daily --json` for each configured source and POSTs to Langfuse. Idempotent. |
+-| `shim/test_ccusage_ship.py` | Tests guarding the Langfuse batch format (usageDetails, model naming, ids, tags). |
++| `shim/ccusage-ship.py` | The shim. Reads `ccusage <source> session --json` for each configured source and ships what Langfuse does not hold yet. |
++| `shim/test_ccusage_ship.py` | Tests guarding the span attributes (usageDetails, model naming, ids, tags) and the difference against what Langfuse holds. |
+ | `shim/.env.example` | Config template. |
+ | `installers/windows/install.ps1` | Clone-based Windows install (also run by the Chocolatey package): shim + Scheduled Task. |
+ | `installers/ubuntu/install.sh` | Clone-based Linux/WSL2 install: shim + systemd user timer. |
+diff --git a/docs/setup.md b/docs/setup.md
+index d6cc32c..31f23fa 100644
+--- a/docs/setup.md
++++ b/docs/setup.md
+@@ -88,14 +88,16 @@ TOKEN_USAGE_HOSTNAME=my-desktop-wsl     # see "One machine, two installs" below
+ Verify before scheduling:
+ 
+ ```bash
+-token-usage --dry-run                   # print the batch, don't send
++token-usage --dry-run                   # print what would be sent, change nothing
++token-usage --self-test                 # canary round trip through Langfuse
+ ```
+ 
+ ## Running & backfilling
+ 
+-The timer ships a rolling `CCUSAGE_SINCE_DAYS` window each run (idempotent —
+-re-shipping a day upserts, never duplicates). A wider window backfills gaps if
+-the machine was offline; the default 14 covers a week or two of downtime.
++Each run compares a rolling `CCUSAGE_SINCE_DAYS` window with what Langfuse
++already holds and ships only the difference, so nothing is ever sent twice. A
++wider window backfills gaps if the machine was offline; the default 14 covers a
++week or two of downtime.
+ 
+ For a one-off historical backfill:
+ 
+@@ -105,7 +107,16 @@ token-usage --since 2026-01-01          # from an exact date
+ ```
+ 
+ ccusage only has whatever history is in the machine's local logs, so a wide
+-window just ships everything available; days with no data ship nothing.
++window just ships everything available that Langfuse does not hold yet.
++
++To correct data already in Langfuse (a pricing or usage-key fix), delete and
++re-send the window's sessions:
++
++```bash
++token-usage --reship --since 2026-06-01
++```
++
++Only sessions still in the local logs are deleted and re-sent.
+ 
+ ## One machine, two installs (Windows + WSL2)
+ 
+diff --git a/packaging/homebrew/token-usage.rb b/packaging/homebrew/token-usage.rb
+index d38c865..420343b 100644
+--- a/packaging/homebrew/token-usage.rb
++++ b/packaging/homebrew/token-usage.rb
+@@ -90,6 +90,7 @@ class TokenUsage < Formula
+ 
+       Run manually / one-off backfill from anywhere:
+            token-usage --dry-run                 # print, don't send
++           token-usage --self-test               # canary round trip
+            token-usage --since-days 300          # backfill 300 days
+            token-usage --since 2026-01-01        # backfill from an exact date
+ 
+diff --git a/shim/.env.example b/shim/.env.example
+index 99507cf..0914baf 100644
+--- a/shim/.env.example
++++ b/shim/.env.example
+@@ -11,9 +11,9 @@ LANGFUSE_SECRET_KEY=sk-lf-REPLACE-ME
+ CCUSAGE_SOURCES=claude,codex,openclaw,pi,copilot,gemini
+ 
+ # --- Optional ---
+-# How many days back each scheduled run (re-)ships. Upserts in Langfuse, so a
+-# wider window just backfills gaps without duplicating — bump it if the machine
+-# is sometimes offline for a while. Default is 14.
++# How many days back each scheduled run compares with Langfuse. Only what
++# Langfuse does not hold yet is shipped, so a wider window just backfills gaps
++# — bump it if the machine is sometimes offline for a while. Default is 14.
+ CCUSAGE_SINCE_DAYS=14
+ 
+ # Trace granularity: "session" (default) groups by ccusage session, so you can
+@@ -31,6 +31,6 @@ CCUSAGE_SINCE_DAYS=14
+ # URL per machine so you know which one went quiet.
+ # HEARTBEAT_URL=https://hc.example.com/ping/REPLACE-ME
+ 
+-# If set to "1", print the batch instead of POSTing. Use for first-time
++# If set to "1", print what would be sent instead of sending. Use for first-time
+ # validation, then unset.
+ # TOKEN_USAGE_DRY_RUN=1
+diff --git a/shim/ccusage-ship.py b/shim/ccusage-ship.py
+index c2b0092..f8d5bfd 100644
+--- a/shim/ccusage-ship.py
++++ b/shim/ccusage-ship.py
+@@ -1,9 +1,25 @@
+-"""Ship ccusage usage to a self-hosted Langfuse instance.
++"""Ship ccusage usage to a self-hosted Langfuse v4 instance.
+ 
+ Reads `ccusage <source> <granularity> --json --since=<since>` for each
+-configured source, then upserts one Langfuse trace per session (default) — or
+-per day — and one generation observation per model. Re-runs are idempotent
+-because Langfuse's ingestion API treats `id` as the stable upsert key.
++configured source and sends one Langfuse trace per session (default) — or per
++day — over OpenTelemetry (OTLP/HTTP JSON, `x-langfuse-ingestion-version: 4`).
++
++Langfuse v4 stores observations append-only: a record re-sent with the same id
++is NOT an update, it is a second row, and every sum counts both. So nothing is
++ever re-sent. Each run asks Langfuse what it already holds for this host
++(Observations API v2), compares it with what ccusage reports now, and ships
++only the difference — per session (or day) and model — as a new generation.
++A session that keeps growing gets one more generation per run in the same
++trace; the totals add up to ccusage's. Langfuse is the only state, so a wider
++window (`--since-days 300`) backfills what is missing without duplicating, on
++any machine, after any reinstall.
++
++`--reship` is for correcting data already in Langfuse (a changed usage key, a
++price that needs the token counts re-sent): it deletes the traces of every
++session in the window that ccusage still has, waits until Langfuse confirms
++they are gone, and then ships those sessions in full. Sessions ccusage no
++longer has on disk are never deleted, so history older than the local logs
++survives.
+ 
+ Configuration comes from environment variables. They can be `export`ed by the
+ shell/cron/systemd unit, or written to a `.env` that this script picks up via
+@@ -15,11 +31,16 @@ The config-dir copy (1) is the durable one: it works from any cwd and survives
+ a `brew upgrade`, which wipes the copy shipped next to the script.
+ 
+ CLI flags (all optional; without them the env-var defaults apply):
+-    --since-days N        (re-)ship the last N days; overrides CCUSAGE_SINCE_DAYS
+-    --since YYYY-MM-DD     (re-)ship since an exact date
++    --since-days N        ship what is missing from the last N days;
++                          overrides CCUSAGE_SINCE_DAYS
++    --since YYYY-MM-DD     ship what is missing since an exact date
+     --granularity G       "session" (default) or "daily"; overrides
+                           CCUSAGE_GRANULARITY
+-    --dry-run             print the batch instead of POSTing
++    --reship              delete and re-send the window's sessions in full
++    --dry-run             print what would be sent/deleted, change nothing
++    --self-test           send a canary trace, read it back, check every
++                          field mapped, delete it (run after a Langfuse
++                          upgrade: the OTel attribute names are Langfuse's)
+ e.g. a one-off backfill from anywhere:  token-usage --since-days 300
+ 
+ Env vars:
+@@ -28,10 +49,9 @@ Env vars:
+     LANGFUSE_SECRET_KEY    sk-lf-...                     (required)
+     CCUSAGE_SOURCES        comma-separated list, e.g.
+                            "claude,codex,openclaw,copilot,gemini" (required)
+-    CCUSAGE_SINCE_DAYS     how many days of history to (re-)ship per run.
+-                           Default 14 — wide enough that a machine offline for
+-                           a week or two backfills the gap on its next run,
+-                           without ballooning request volume (upserts dedupe).
++    CCUSAGE_SINCE_DAYS     how many days back each run compares. Default 14 —
++                           wide enough that a machine offline for a week or
++                           two backfills the gap on its next run.
+     CCUSAGE_GRANULARITY    "session" (default) or "daily". Session groups one
+                            trace per ccusage session (tagged with its project);
+                            daily groups one trace per calendar day.
+@@ -43,19 +63,18 @@ Env vars:
+                            timer never fired, ccusage broke, Langfuse
+                            unreachable — trips the monitor's alert. Use one
+                            URL per machine; the ping never fails the run.
+-    TOKEN_USAGE_DRY_RUN    if set to "1", print what would be POSTed
+-                           instead of sending. Useful for first-time
+-                           validation.
++    TOKEN_USAGE_DRY_RUN    if set to "1", same as --dry-run.
+ 
+ Exit codes:
+-    0  success (all source/day combinations ingested or already up to date)
+-    1  configuration error (missing env vars, etc.)
++    0  success (every source is up to date in Langfuse)
++    1  configuration error (missing env vars, another run holds the lock)
+     2  one or more sources failed; check the log
+ """
+ from __future__ import annotations
+ 
+ import argparse
+ import functools
++import hashlib
+ import json
+ import os
+ import re
+@@ -66,13 +85,32 @@ import sys
+ import time
+ from datetime import datetime, timedelta, timezone
+ from pathlib import Path
+-from typing import Any
++from typing import Any, Iterator
+ 
+ import requests
+ 
++__version__ = "0.2.0"
++
+ REQUIRED_ENV = ("LANGFUSE_HOST", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY",
+                 "CCUSAGE_SOURCES")
+ 
++OTLP_PATH = "/api/public/otel/v1/traces"
++OBSERVATIONS_PATH = "/api/public/v2/observations"
++TRACES_PATH = "/api/public/traces"
++# Without this header Langfuse v4 routes OTel spans through its staging
++# pipeline, which delays them by up to 15 minutes. With it they are visible in
++# seconds — which the next run's comparison depends on.
++INGESTION_HEADERS = {"x-langfuse-ingestion-version": "4"}
++
++# The four token counts compared and shipped. ccusage's names on the left.
++TOKEN_FIELDS = ("inputTokens", "outputTokens", "cacheCreationTokens",
++                "cacheReadTokens")
++
++# How long --reship waits for Langfuse's asynchronous trace deletion before it
++# gives up on a source (shipping into a trace still being deleted would let
++# the deletion take the new data with it).
++DELETE_TIMEOUT_S = 600
++
+ 
+ def _config_dir() -> Path:
+     """Durable per-user config dir for token-usage (XDG-aware)."""
+@@ -81,6 +119,15 @@ def _config_dir() -> Path:
+     return base / "token-usage"
+ 
+ 
++def _state_dir() -> Path:
++    """Per-user state dir: where the run lock lives."""
++    if sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
++        return Path(os.environ["LOCALAPPDATA"]) / "token-usage"
++    xdg = os.environ.get("XDG_STATE_HOME")
++    base = Path(xdg) if xdg else Path.home() / ".local" / "state"
++    return base / "token-usage"
++
++
+ def _load_dotenv_best_effort() -> None:
+     """Load the first `.env` found, searching (in order) the durable per-user
+     config dir, then next to this script, then the current directory.
+@@ -196,11 +243,8 @@ def _cache_read_key(model: str) -> str:
+         wire name) and `input_cache_read`.
+       * OpenAI entries price only `input_cache_read` / `input_cached_tokens`.
+ 
+-    Sending Anthropic's name for every source therefore left cache reads
+-    unpriced on the OpenAI models — and for codex sessions the cache-read
+-    bucket is the overwhelming majority of the tokens, so the reported cost was
+-    a small fraction of the real one. Emit exactly one key, chosen by model
+-    family, so the totals stay correct (Langfuse sums usageDetails).
++    Emit exactly one key, chosen by model family, so the totals stay correct
++    (Langfuse sums usageDetails).
+     """
+     head = model.split("/")[-1].lower()
+     if head.startswith("claude") or head.startswith("anthropic."):
+@@ -210,213 +254,602 @@ def _cache_read_key(model: str) -> str:
+ 
+ def _usage_details(model: str, bd: dict[str, Any]) -> dict[str, int]:
+     """Token counts for one model's generation, keyed the way Langfuse's price
+-    table for that provider expects."""
+-    return {
++    table for that provider expects. Zero counts are left out: Langfuse treats
++    a missing key as zero, and a delta generation usually moves one or two."""
++    details = {
+         "input": int(bd.get("inputTokens", 0)),
+         "output": int(bd.get("outputTokens", 0)),
+         # Anthropic charges a premium for cache writes; OpenAI does not price
+-        # them at all, and ccusage reports 0 there, so this key is harmless on
+-        # non-Anthropic models.
++        # them at all, and ccusage reports 0 there.
+         "cache_creation_input_tokens": int(bd.get("cacheCreationTokens", 0)),
+         _cache_read_key(model): int(bd.get("cacheReadTokens", 0)),
+     }
++    return {k: v for k, v in details.items() if v}
++
++
++def _tokens_from_usage_details(details: dict[str, Any]) -> dict[str, int]:
++    """Inverse of _usage_details, for what Langfuse already holds. Both
++    cache-read keys count: data shipped before the per-provider key was
++    introduced carries Anthropic's name for every model."""
++    def n(key: str) -> int:
++        try:
++            return int(details.get(key) or 0)
++        except (TypeError, ValueError):
++            return 0
++    return {
++        "inputTokens": n("input"),
++        "outputTokens": n("output"),
++        "cacheCreationTokens": n("cache_creation_input_tokens"),
++        "cacheReadTokens": n("cache_read_input_tokens") + n("input_cache_read"),
++    }
++
++
++# --- ccusage rows -> units ---------------------------------------------------
+ 
++_ROLLOUT_TS = re.compile(r"rollout-(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})")
+ 
+-def _build_batch(rows: list[dict[str, Any]], host: str, source: str,
+-                 granularity: str = "session") -> list[dict[str, Any]]:
+-    """Map ccusage rows to a Langfuse ingestion batch.
+ 
+-    granularity is "session" (default) or "daily":
+-      * session — one trace per ccusage sessionId, timestamped at the session's
+-        first activity and tagged with its project, so you can see which
+-        session / project drove the spend.
+-      * daily — one trace per calendar day.
++def _session_start(row: dict[str, Any]) -> str | None:
++    """A session's first activity. codex reports none; its session id embeds
++    the rollout file's creation time ("…/rollout-2026-05-28T19-05-55-…"),
++    which is when the session began."""
++    if row.get("firstActivity"):
++        return row["firstActivity"]
++    m = _ROLLOUT_TS.search(str(row.get("sessionId") or row.get("sessionFile")
++                               or ""))
++    if m:
++        return f"{m.group(1)}T{m.group(2)}:{m.group(3)}:{m.group(4)}Z"
++    return row.get("lastActivity")
+ 
+-    Either way each trace gets one generation-create event per model, carrying
+-    token counts in Langfuse v3 `usageDetails` (incl. cache tokens); cost is
+-    left to Langfuse to compute from its dated model pricing.
++
++def _model_breakdowns(row: dict[str, Any], source: str) -> list[dict[str, Any]]:
++    """Per-model token counts for one row.
+ 
+     ccusage reports per-model breakdowns when `modelBreakdowns` is present
+-    (claude). When it isn't, the model name still lives elsewhere: codex puts
+-    it in a `models` dict (e.g. {"gpt-5.5": {...}}). We use that real model
+-    name so Langfuse can price the generation; only if no model name is found
+-    anywhere do we fall back to the source name.
+-    """
+-    events: list[dict[str, Any]] = []
+-    now_iso = datetime.now(timezone.utc).isoformat()
++    (claude, pi). When it isn't, the model name still lives elsewhere: claude
++    uses `modelsUsed` (a list), codex a `models` dict keyed by model name
++    (e.g. {"gpt-5.5": {...}}). The real name is what lets Langfuse price the
++    generation; the source name is only the last resort."""
++    breakdowns = row.get("modelBreakdowns")
++    if breakdowns:
++        return breakdowns
++    models = row.get("models")
++    if isinstance(models, dict) and models:
++        return [{"modelName": name, **(counts or {})}
++                for name, counts in models.items()]
++    model_name = (row.get("modelsUsed") or [source])[0]
++    return [{"modelName": model_name,
++             **{f: row.get(f, 0) for f in TOKEN_FIELDS}}]
++
++
++def _units(rows: list[dict[str, Any]], host: str, source: str,
++           granularity: str) -> list[dict[str, Any]]:
++    """Normalize ccusage rows into units: one trace each (a session or a day),
++    with the cumulative token counts per model ccusage reports for it now."""
++    units: list[dict[str, Any]] = []
+     for row in rows:
+-        session_id: str | None = None
+         if granularity == "daily":
+             date = row.get("date")
+             if not date:
+                 continue
+-            trace_id = f"ccusage-{host}-{source}-{date}"
+-            trace_ts = start = f"{date}T00:00:00Z"
+-            end = f"{date}T23:59:59Z"
++            key = ("daily", date)
++            trace_key = f"ccusage-{host}-{source}-{date}"
++            start, end = f"{date}T00:00:00Z", f"{date}T23:59:59Z"
+             metadata = {"host": host, "source": source, "date": date}
+-            tags: list[str] = []
+-        else:  # session
++            session_id, tags = None, []
++        else:
+             sid = row.get("sessionId")
+-            if not sid:
++            start = _session_start(row)
++            if not sid or not start:
+                 continue
+-            session_id = sid
+-            trace_id = f"ccusage-{host}-{source}-sess-{sid}"
+-            start = row.get("firstActivity") or now_iso
++            key = ("session", sid)
++            trace_key = f"ccusage-{host}-{source}-sess-{sid}"
+             end = row.get("lastActivity") or start
+-            trace_ts = start
+             project = row.get("projectPath")
+             label = _project_label(project)
+-            metadata = {"host": host, "source": source, "sessionId": sid,
+-                        "project": project,
+-                        "firstActivity": start, "lastActivity": end}
++            metadata = {"host": host, "source": source, "sessionId": sid}
++            if project:
++                metadata["project"] = project
++            session_id = sid
+             # host -> userId, source -> trace name, so the ONLY tag is the
+-            # project (a machine-independent label). Keeps the tag picker clean.
++            # project (a machine-independent label).
+             tags = [f"project:{label}"] if label else []
+-
+-        # Map our dimensions onto Langfuse's first-class fields: host -> userId
+-        # (Users view), source -> name, session -> sessionId (Sessions view).
+-        trace_body: dict[str, Any] = {
+-            "id": trace_id,
+-            "name": f"ccusage:{source}",
+-            "timestamp": trace_ts,
+-            "userId": host,
+-            "metadata": metadata,
+-            "tags": tags,
+-        }
+-        if session_id:
+-            trace_body["sessionId"] = session_id
+-        events.append({
+-            "id": f"{trace_id}-trace-{int(time.time() * 1000)}",
+-            "type": "trace-create",
+-            "timestamp": now_iso,
+-            "body": trace_body,
++        models: dict[str, dict[str, int]] = {}
++        for bd in _model_breakdowns(row, source):
++            model = bd.get("modelName") or "unknown"
++            counts = models.setdefault(model, dict.fromkeys(TOKEN_FIELDS, 0))
++            for f in TOKEN_FIELDS:
++                counts[f] += int(bd.get(f) or 0)
++        units.append({
++            "source": source, "key": key, "trace_key": trace_key,
++            "trace_id": _hex_id(trace_key, 32),
++            "start": start, "end": end, "session_id": session_id,
++            "tags": tags, "metadata": metadata, "models": models,
+         })
++    return units
+ 
+-        breakdowns = row.get("modelBreakdowns") or []
+-        if not breakdowns:
+-            # Sources without modelBreakdowns (e.g. codex) still name their
+-            # model elsewhere: claude uses `modelsUsed` (a list), codex uses
+-            # `models` (a dict keyed by model name, e.g. {"gpt-5.5": {...}}).
+-            # Prefer the real model name so Langfuse can price it (a generic
+-            # "codex" label matches no model definition -> cost 0); fall back
+-            # to the source name only if neither is present.
+-            model_name = (
+-                row.get("modelsUsed")
+-                or list(row.get("models") or {})
+-                or [source]
+-            )[0]
+-            breakdowns = [{
+-                "modelName": model_name,
+-                "inputTokens": row.get("inputTokens", 0),
+-                "outputTokens": row.get("outputTokens", 0),
+-                "cacheCreationTokens": row.get("cacheCreationTokens", 0),
+-                "cacheReadTokens": row.get("cacheReadTokens", 0),
+-            }]
+-
+-        for bd in breakdowns:
+-            model = bd.get("modelName") or "unknown"
+-            gen_id = f"{trace_id}-gen-{model}"
+-            events.append({
+-                "id": f"{gen_id}-evt-{int(time.time() * 1000)}",
+-                "type": "generation-create",
+-                "timestamp": now_iso,
+-                "body": {
+-                    "id": gen_id,
+-                    "traceId": trace_id,
+-                    "name": f"{source}:{model}",
+-                    "model": model,
+-                    "startTime": start,
+-                    "endTime": end,
+-                    # usageDetails (Langfuse v3) makes every token type
+-                    # first-class: cache tokens count toward the totals and
+-                    # show up in "Usage by type", instead of being buried in
+-                    # metadata where Langfuse ignores them. Langfuse sums these
+-                    # for the trace's total tokens. The cache_read bucket
+-                    # dwarfs input/output, so this is the difference between
+-                    # the dashboard undercounting by ~100x and being accurate.
+-                    #
+-                    # The cache-read key is provider-specific — see
+-                    # _cache_read_key.
+-                    "usageDetails": _usage_details(model, bd),
+-                    # No costDetails: Langfuse computes cost itself from these
+-                    # token counts x its dated model prices (historically
+-                    # correct), and leaves self-hosted models with no price
+-                    # definition at 0 instead of a bogus number.
+-                },
++
++# --- what Langfuse already holds --------------------------------------------
++
++def _unit_key_of(obs: dict[str, Any]) -> tuple[str, str] | None:
++    md = obs.get("metadata") or {}
++    if md.get("sessionId") or obs.get("sessionId"):
++        return ("session", md.get("sessionId") or obs["sessionId"])
++    if md.get("date"):
++        return ("daily", md["date"])
++    return None
++
++
++def _source_of(obs: dict[str, Any]) -> str | None:
++    md = obs.get("metadata") or {}
++    if md.get("source"):
++        return md["source"]
++    name = obs.get("traceName") or ""
++    return name.split(":", 1)[1] if name.startswith("ccusage:") else None
++
++
++def _iter_observations(host_url: str, auth: tuple[str, str], host: str,
++                       from_start: str) -> Iterator[dict[str, Any]]:
++    """Every generation Langfuse holds for this host from `from_start` on,
++    following the v2 cursor."""
++    params: dict[str, Any] = {
++        "userId": host, "type": "GENERATION", "fromStartTime": from_start,
++        "fields": "core,basic,usage,model,metadata,trace_context",
++        "limit": 1000,
++    }
++    while True:
++        resp = _request("GET", f"{host_url}{OBSERVATIONS_PATH}", auth,
++                        params=params)
++        payload = resp.json()
++        yield from payload.get("data") or []
++        cursor = (payload.get("meta") or {}).get("cursor")
++        if not cursor:
++            return
++        params["cursor"] = cursor
++
++
++def _shipped(observations: Iterator[dict[str, Any]]) -> dict[str, Any]:
++    """Fold Langfuse's generations into what has been shipped per
++    (source, unit, model): token totals, the latest end time, and the trace ids
++    holding them.
++
++    Rows sharing an id are one observation, counted once — the data the
++    pre-v4 shim re-sent hourly under the same id shows up that way until it is
++    cleaned up, and so does a POST retried after a timeout. The newest copy
++    (the largest totals; ccusage counts only grow) wins."""
++    by_id: dict[str, dict[str, Any]] = {}
++    for obs in observations:
++        oid = obs.get("id")
++        # Legacy traces are not counted: Langfuse's dual write copies them
++        # into v4 incompletely, and _migrate_legacy moves them over whole.
++        if not oid or _is_legacy(obs.get("traceId")):
++            continue
++        prev = by_id.get(oid)
++        if prev is None or (_total(obs) >= _total(prev)):
++            by_id[oid] = obs
++    shipped: dict[tuple[str, tuple[str, str], str], dict[str, Any]] = {}
++    for obs in by_id.values():
++        source, key = _source_of(obs), _unit_key_of(obs)
++        if not source or not key:
++            continue
++        entry = shipped.setdefault(
++            (source, key, obs.get("model") or "unknown"),
++            {"tokens": dict.fromkeys(TOKEN_FIELDS, 0), "end": None,
++             "trace_ids": set()})
++        for f, v in _tokens_from_usage_details(
++                obs.get("usageDetails") or {}).items():
++            entry["tokens"][f] += v
++        end = obs.get("endTime") or obs.get("startTime")
++        if end and (entry["end"] is None or _ts(end) > _ts(entry["end"])):
++            entry["end"] = end
++        if obs.get("traceId"):
++            entry["trace_ids"].add(obs["traceId"])
++    return shipped
++
++
++def _is_legacy(trace_id: str | None) -> bool:
++    """Traces the pre-v4 shim wrote through the legacy ingestion API carry
++    their readable key as id; OTel trace ids are 32 hex digits."""
++    return bool(trace_id) and trace_id.startswith("ccusage-")
++
++
++def _total(obs: dict[str, Any]) -> int:
++    return sum(_tokens_from_usage_details(obs.get("usageDetails") or {})
++               .values())
++
++
++# --- the difference -> OTel spans --------------------------------------------
++
++def _plan(units: list[dict[str, Any]],
++          shipped: dict[tuple[str, tuple[str, str], str], dict[str, Any]],
++          ) -> tuple[list[dict[str, Any]], list[str]]:
++    """The generations to ship: per unit and model, what ccusage reports beyond
++    what Langfuse holds. Returns (spans, warnings).
++
++    A count below what was shipped (ccusage re-attributed tokens between
++    models, or a log was rewritten) cannot be taken back without deleting the
++    trace; it is reported, and that field ships nothing until ccusage catches
++    up. `--reship` is the way to correct it."""
++    spans: list[dict[str, Any]] = []
++    warnings: list[str] = []
++    for unit in units:
++        for model, now in unit["models"].items():
++            prev = shipped.get((unit["source"], unit["key"], model))
++            before = prev["tokens"] if prev else dict.fromkeys(TOKEN_FIELDS, 0)
++            delta = {f: now[f] - before[f] for f in TOKEN_FIELDS}
++            if any(v < 0 for v in delta.values()):
++                warnings.append(
++                    f"{unit['trace_key']} {model}: Langfuse holds more than "
++                    f"ccusage reports ({', '.join(f'{f} {v}' for f, v in delta.items() if v < 0)}); "
++                    "run with --reship to correct it")
++                delta = {f: max(v, 0) for f, v in delta.items()}
++            if not any(delta.values()):
++                continue
++            # The new tokens were used after what was shipped last; dating the
++            # generation from there puts its cost on the right day.
++            start = unit["start"]
++            if prev and prev["end"] and _ts(prev["end"]) > _ts(start):
++                start = prev["end"]
++            if _ts(start) > _ts(unit["end"]):
++                start = unit["end"]
++            spans.append({
++                "unit": unit, "model": model, "start": start,
++                "end": unit["end"], "usage": _usage_details(model, delta),
++                # Deterministic per target state: a POST retried after a
++                # timeout re-sends the same id, which _shipped counts once and
++                # ClickHouse eventually merges.
++                "span_id": _hex_id(
++                    f"{unit['trace_key']}|{model}|"
++                    + ",".join(str(now[f]) for f in TOKEN_FIELDS), 16),
+             })
+-    return events
++    return spans, warnings
+ 
+ 
+-def _ship(host_url: str, pk: str, sk: str,
+-          batch: list[dict[str, Any]]) -> None:
+-    if not batch:
+-        return
+-    if os.environ.get("TOKEN_USAGE_DRY_RUN") == "1":
+-        print(json.dumps({"batch": batch}, indent=2))
+-        return
+-    # Post in chunks so a source with many sessions stays well under Langfuse's
+-    # request-size limit; each chunk is an independent ingestion request, and
+-    # the deterministic ids mean a retried/overlapping chunk just upserts.
+-    for i in range(0, len(batch), 100):
+-        chunk = batch[i:i + 100]
+-        # Retry transient network failures (the in-cluster gateway occasionally
+-        # resets the connection mid-request); deterministic ids make a retried
+-        # chunk a safe upsert. Give up after a few tries and let the caller mark
+-        # the source failed — the next scheduled run backfills it.
+-        resp = None
+-        for attempt in range(4):
+-            try:
+-                resp = requests.post(
+-                    f"{host_url}/api/public/ingestion",
+-                    auth=(pk, sk),
+-                    json={"batch": chunk},
+-                    timeout=30,
+-                )
+-                break
+-            except requests.RequestException:
+-                if attempt == 3:
+-                    raise
+-                time.sleep(2 * (attempt + 1))
+-        if resp.status_code >= 400:
+-            sys.stderr.write(
+-                f"[ccusage-ship] Langfuse rejected batch: "
+-                f"HTTP {resp.status_code} {resp.text[:500]}\n")
+-            resp.raise_for_status()
+-        # 207 multi-status: the request succeeded but some events may have been
+-        # rejected. Surface that instead of silently undercounting.
++def _hex_id(key: str, length: int) -> str:
++    return hashlib.sha256(key.encode()).hexdigest()[:length]
++
++
++def _ts(iso: str) -> datetime:
++    return datetime.fromisoformat(iso.replace("Z", "+00:00"))
++
++
++def _nanos(iso: str) -> str:
++    return str(int(_ts(iso).timestamp() * 1_000_000) * 1000)
++
++
++def _attr(key: str, value: Any) -> dict[str, Any]:
++    if isinstance(value, list):
++        return {"key": key, "value": {"arrayValue": {
++            "values": [{"stringValue": str(v)} for v in value]}}}
++    return {"key": key, "value": {"stringValue": str(value)}}
++
++
++def _otel_span(span: dict[str, Any]) -> dict[str, Any]:
++    """One OTLP/JSON span carrying a Langfuse generation.
++
++    v4 queries observations directly, so the trace-level fields (user, session,
++    name, tags, metadata) go on every span rather than on a trace record."""
++    unit, model = span["unit"], span["model"]
++    source = unit["source"]
++    attrs = [
++        _attr("langfuse.observation.type", "generation"),
++        _attr("langfuse.observation.model.name", model),
++        # No cost_details: Langfuse computes cost from these token counts and
++        # its dated model prices, and leaves self-hosted models with no price
++        # definition at 0 instead of a bogus number.
++        _attr("langfuse.observation.usage_details", json.dumps(span["usage"])),
++        _attr("langfuse.user.id", unit["metadata"]["host"]),
++        _attr("langfuse.trace.name", f"ccusage:{source}"),
++    ]
++    if unit["session_id"]:
++        attrs.append(_attr("langfuse.session.id", unit["session_id"]))
++    if unit["tags"]:
++        attrs.append(_attr("langfuse.trace.tags", unit["tags"]))
++    for k, v in unit["metadata"].items():
++        attrs.append(_attr(f"langfuse.trace.metadata.{k}", v))
++        attrs.append(_attr(f"langfuse.observation.metadata.{k}", v))
++    return {
++        "traceId": unit["trace_id"],
++        "spanId": span["span_id"],
++        "name": f"{source}:{model}",
++        "kind": 1,  # SPAN_KIND_INTERNAL
++        "startTimeUnixNano": _nanos(span["start"]),
++        "endTimeUnixNano": _nanos(span["end"]),
++        "attributes": attrs,
++    }
++
++
++def _otlp_body(spans: list[dict[str, Any]]) -> dict[str, Any]:
++    return {"resourceSpans": [{
++        "resource": {"attributes": [_attr("service.name", "token-usage")]},
++        "scopeSpans": [{
++            "scope": {"name": "token-usage", "version": __version__},
++            "spans": [_otel_span(s) for s in spans],
++        }],
++    }]}
++
++
++# --- HTTP ---------------------------------------------------------------------
++
++def _request(method: str, url: str, auth: tuple[str, str],
++             **kwargs: Any) -> requests.Response:
++    """One Langfuse API call, retrying transient network failures (the
++    in-cluster gateway occasionally resets a connection mid-request). An HTTP
++    error status is raised, not retried."""
++    for attempt in range(4):
+         try:
+-            errors = (resp.json() or {}).get("errors") or []
++            resp = requests.request(method, url, auth=auth, timeout=60,
++                                    **kwargs)
++            break
++        except requests.RequestException:
++            if attempt == 3:
++                raise
++            time.sleep(2 * (attempt + 1))
++    if resp.status_code >= 400:
++        sys.stderr.write(
++            f"[ccusage-ship] {method} {url.split('/api/', 1)[-1]}: "
++            f"HTTP {resp.status_code} {resp.text[:500]}\n")
++        resp.raise_for_status()
++    return resp
++
++
++def _ship(host_url: str, auth: tuple[str, str],
++          spans: list[dict[str, Any]]) -> None:
++    # Chunked so a large backfill stays well under the request-size limit.
++    for i in range(0, len(spans), 100):
++        resp = _request("POST", f"{host_url}{OTLP_PATH}", auth,
++                        json=_otlp_body(spans[i:i + 100]),
++                        headers=INGESTION_HEADERS)
++        try:
++            partial = (resp.json() or {}).get("partialSuccess") or {}
+         except ValueError:
+-            errors = []
+-        if errors:
+-            sys.stderr.write(
+-                f"[ccusage-ship] {len(errors)} event(s) rejected by Langfuse: "
+-                f"{json.dumps(errors[:2])[:400]}\n")
++            partial = {}
++        if int(partial.get("rejectedSpans") or 0):
++            raise requests.HTTPError(
++                f"Langfuse rejected {partial['rejectedSpans']} span(s): "
++                f"{partial.get('errorMessage', '')[:400]}")
++
++
++def _delete_traces(host_url: str, auth: tuple[str, str], trace_ids: list[str],
++                   host: str, from_start: str) -> None:
++    """Delete traces and wait until Langfuse no longer returns them. Deletion
++    is asynchronous; shipping into a trace whose deletion has not run yet
++    would let it take the new spans with it."""
++    for i in range(0, len(trace_ids), 100):
++        _request("DELETE", f"{host_url}{TRACES_PATH}", auth,
++                 json={"traceIds": trace_ids[i:i + 100]})
++    pending = set(trace_ids)
++    deadline = time.monotonic() + DELETE_TIMEOUT_S
++    while True:
++        present = {o.get("traceId") for o in
++                   _iter_observations(host_url, auth, host, from_start)}
++        pending &= present
++        if not pending:
++            return
++        if time.monotonic() > deadline:
++            raise TimeoutError(
++                f"{len(pending)} trace(s) still present after "
++                f"{DELETE_TIMEOUT_S}s; not re-shipping them")
++        time.sleep(10)
++
++
++# --- moving the pre-v4 shim's traces over -------------------------------------
++
++def _iter_legacy(host_url: str, auth: tuple[str, str], path: str,
++                 params: dict[str, Any]) -> Iterator[dict[str, Any]]:
++    """Page through a v3 list endpoint (`page`/`totalPages`)."""
++    page = 1
++    while True:
++        resp = _request("GET", f"{host_url}{path}", auth,
++                        params={**params, "page": page, "limit": 100})
++        payload = resp.json()
++        yield from payload.get("data") or []
++        if page >= int((payload.get("meta") or {}).get("totalPages") or 0):
++            return
++        page += 1
++
++
++def _legacy_units(host_url: str, auth: tuple[str, str],
++                  host: str) -> list[dict[str, Any]]:
++    """The pre-v4 shim's traces for `host`, read from Langfuse's v3 tables
++    (complete, unlike their dual-written v4 copy) and shaped as units, so
++    _plan can ship them like ccusage rows. Each carries the legacy trace id it
++    replaces. The trace key is the legacy id itself, which is the formula
++    _units uses: a session that keeps growing lands in the same trace."""
++    gens: dict[str, list[dict[str, Any]]] = {}
++    for obs in _iter_legacy(host_url, auth, "/api/public/observations",
++                            {"userId": host, "type": "GENERATION"}):
++        if _is_legacy(obs.get("traceId")):
++            gens.setdefault(obs["traceId"], []).append(obs)
++    units: list[dict[str, Any]] = []
++    for trace in _iter_legacy(host_url, auth, TRACES_PATH, {"userId": host}):
++        tid, name = trace.get("id"), trace.get("name") or ""
++        if not _is_legacy(tid) or not name.startswith("ccusage:"):
++            continue
++        source = name.split(":", 1)[1]
++        md = trace.get("metadata") or {}
++        obs_list = gens.get(tid, [])
++        start = trace.get("timestamp")
++        ends = [o.get("endTime") or o.get("startTime") for o in obs_list]
++        end = max([e for e in ends if e], key=_ts, default=start)
++        if trace.get("sessionId"):
++            key: tuple[str, str] = ("session", trace["sessionId"])
++            metadata = {"host": host, "source": source,
++                        "sessionId": trace["sessionId"]}
++            if md.get("project"):
++                metadata["project"] = md["project"]
++        else:
++            # A daily id ends in its date: ccusage-<host>-<source>-YYYY-MM-DD
++            date = md.get("date") or tid[-10:]
++            key = ("daily", date)
++            metadata = {"host": host, "source": source, "date": date}
++        models: dict[str, dict[str, int]] = {}
++        for o in obs_list:
++            counts = models.setdefault(o.get("model") or "unknown",
++                                       dict.fromkeys(TOKEN_FIELDS, 0))
++            for f, v in _tokens_from_usage_details(
++                    o.get("usageDetails") or {}).items():
++                counts[f] += v
++        if not start or not models:
++            continue
++        if _ts(end) < _ts(start):
++            end = start
++        units.append({
++            "source": source, "key": key, "trace_key": tid,
++            "trace_id": _hex_id(tid, 32), "start": start, "end": end,
++            "session_id": trace.get("sessionId"),
++            "tags": list(trace.get("tags") or []), "metadata": metadata,
++            "models": models, "legacy_trace_id": tid,
++        })
++    return units
++
++
++def _wait_visible(host_url: str, auth: tuple[str, str], host: str,
++                  from_start: str, span_ids: set[str]) -> None:
++    deadline = time.monotonic() + 300
++    while True:
++        seen = {o.get("id") for o in
++                _iter_observations(host_url, auth, host, from_start)}
++        if span_ids <= seen:
++            return
++        if time.monotonic() > deadline:
++            raise TimeoutError(f"{len(span_ids - seen)} migrated "
++                               "generation(s) not visible after 300s")
++        time.sleep(5)
++
++
++def _migrate_legacy(host_url: str, auth: tuple[str, str], host: str,
++                    dry_run: bool) -> list[dict[str, Any]]:
++    """Move this host's pre-v4 traces onto OTel: ship what the v4 data does
++    not hold yet, wait until Langfuse returns it, then delete the legacy
++    traces. Re-runnable at any point — a run cut short ships nothing twice
++    and deletes nothing that was not re-sent first. Returns the
++    generations shipped (in a dry run: the ones that would be).
++
++    Needs Langfuse's v3 read API, which exists only while the server runs
++    the `legacy` or `dual` write mode; after the cutover to `events_only`
++    there is nothing left to move."""
++    try:
++        units = _legacy_units(host_url, auth, host)
++    except requests.HTTPError as exc:
++        code = exc.response.status_code if exc.response is not None else 0
++        if code in (400, 404, 405, 410, 501):
++            return []
++        raise
++    if not units:
++        return []
++    from_start = _window_start(units, "9999-12-31")
++    # Warnings are expected and dropped: a session that grew after the
++    # pre-v4 shim's last run holds more on OTel than its legacy snapshot.
++    spans, _ = _plan(units, _shipped(
++        _iter_observations(host_url, auth, host, from_start)))
++    doomed = sorted(u["legacy_trace_id"] for u in units)
++    if dry_run:
++        print(json.dumps({"migrate_delete_legacy_traces": doomed,
++                          **_otlp_body(spans)}, indent=2))
++        sys.stderr.write(f"[ccusage-ship] migrate: would move "
++                         f"{len(doomed)} legacy trace(s), shipping "
++                         f"{len(spans)} generation(s)\n")
++        return spans
++    if spans:
++        _ship(host_url, auth, spans)
++        _wait_visible(host_url, auth, host, from_start,
++                      {s["span_id"] for s in spans})
++    for i in range(0, len(doomed), 100):
++        _request("DELETE", f"{host_url}{TRACES_PATH}", auth,
++                 json={"traceIds": doomed[i:i + 100]})
++    sys.stderr.write(f"[ccusage-ship] migrate: moved {len(doomed)} legacy "
++                     f"trace(s) to OTel, shipped {len(spans)} "
++                     "generation(s)\n")
++    return spans
++
++
++def _as_observation(span: dict[str, Any]) -> dict[str, Any]:
++    """A planned span as the Observations API would return it, so a dry run
++    can count the migration it did not perform."""
++    unit = span["unit"]
++    return {"id": span["span_id"], "traceId": unit["trace_id"],
++            "model": span["model"], "sessionId": unit["session_id"],
++            "traceName": f"ccusage:{unit['source']}",
++            "metadata": unit["metadata"], "usageDetails": span["usage"],
++            "startTime": span["start"], "endTime": span["end"]}
++
++
++# --- run ----------------------------------------------------------------------
++
++class _Lock:
++    """One run at a time per user: two overlapping runs would both see the
++    same gap and ship it twice. A lock older than two hours is from a run
++    that died, and is taken over."""
++
++    def __init__(self, path: Path) -> None:
++        self.path = path
++        self.fd: int | None = None
++
++    def acquire(self) -> bool:
++        self.path.parent.mkdir(parents=True, exist_ok=True)
++        for _ in range(2):
++            try:
++                self.fd = os.open(self.path,
++                                  os.O_CREAT | os.O_EXCL | os.O_WRONLY)
++                os.write(self.fd, str(os.getpid()).encode())
++                return True
++            except FileExistsError:
++                try:
++                    age = time.time() - self.path.stat().st_mtime
++                except FileNotFoundError:
++                    continue
++                if age < 2 * 3600:
++                    return False
++                self.path.unlink(missing_ok=True)
++        return False
++
++    def release(self) -> None:
++        if self.fd is not None:
++            os.close(self.fd)
++            self.path.unlink(missing_ok=True)
++            self.fd = None
+ 
+ 
+ def _parse_args(argv: list[str]) -> argparse.Namespace:
+     p = argparse.ArgumentParser(
+         prog="token-usage",
+         description="Ship ccusage usage (per session by default) to a "
+-                    "self-hosted Langfuse instance.")
++                    "self-hosted Langfuse v4 instance. Ships only what "
++                    "Langfuse does not hold yet.")
+     window = p.add_mutually_exclusive_group()
+     window.add_argument(
+         "--since-days", type=int, metavar="N", default=None,
+-        help="(Re-)ship the last N days. Overrides CCUSAGE_SINCE_DAYS. "
++        help="Compare the last N days. Overrides CCUSAGE_SINCE_DAYS. "
+              "Handy for one-off backfills, e.g. --since-days 300.")
+     window.add_argument(
+         "--since", metavar="YYYY-MM-DD", default=None,
+-        help="(Re-)ship since this exact date. Overrides --since-days and "
++        help="Compare since this exact date. Overrides --since-days and "
+              "CCUSAGE_SINCE_DAYS.")
+     p.add_argument(
+         "--granularity", choices=["session", "daily"], default=None,
+         help="Group traces by session (default) or by day. Overrides "
+              "CCUSAGE_GRANULARITY. Session shows which session/project drove "
+              "the spend; daily is one trace per calendar day.")
++    p.add_argument(
++        "--reship", action="store_true",
++        help="Delete the traces of every session in the window that ccusage "
++             "still has, then ship those sessions in full. For correcting "
++             "data already in Langfuse.")
++    p.add_argument(
++        "--migrate-host", metavar="HOST", default=None,
++        help="Only move HOST's pre-v4 traces onto OTel, then exit. Every run "
++             "does this for its own host; this is for machines that no "
++             "longer run token-usage.")
++    p.add_argument(
++        "--self-test", action="store_true",
++        help="Send a canary trace under a throwaway host, read it back, "
++             "check every field Langfuse mapped, and delete it. Run after "
++             "a Langfuse upgrade.")
+     p.add_argument(
+         "--dry-run", action="store_true",
+-        help="Print the batch instead of POSTing (same as "
+-             "TOKEN_USAGE_DRY_RUN=1).")
++        help="Print what would be shipped (and deleted) and change nothing "
++             "(same as TOKEN_USAGE_DRY_RUN=1).")
+     return p.parse_args(argv)
+ 
+ 
+@@ -432,13 +865,141 @@ def _ping_heartbeat(url: str) -> None:
+         sys.stderr.write(f"[ccusage-ship] heartbeat ping failed: {exc}\n")
+ 
+ 
++def _self_test(langfuse: str, auth: tuple[str, str], host: str) -> int:
++    """Round-trip a canary through Langfuse and compare what comes back with
++    what was sent. The OTel attribute names are Langfuse's to change; this is
++    what notices when an upgrade stops mapping one of them."""
++    canary_host = f"token-usage-selftest-{host}"
++    sid = f"selftest-{int(time.time())}"
++    started = datetime.now(timezone.utc) - timedelta(days=2)
++    row = {"sessionId": sid, "projectPath": "-home-x-source-selftest",
++           "firstActivity": started.strftime("%Y-%m-%dT%H:%M:%SZ"),
++           "lastActivity": (started + timedelta(hours=1))
++           .strftime("%Y-%m-%dT%H:%M:%SZ"),
++           "modelBreakdowns": [{"modelName": "claude-opus-4-8",
++                                "inputTokens": 11, "outputTokens": 22,
++                                "cacheCreationTokens": 33,
++                                "cacheReadTokens": 44}]}
++    units = _units([row], canary_host, "selftest", "session")
++    spans, _ = _plan(units, {})
++    trace_id = units[0]["trace_id"]
++    from_start = _window_start(units, started.date().isoformat())
++    problems: list[str] = []
++    try:
++        _ship(langfuse, auth, spans)
++        obs: list[dict[str, Any]] = []
++        deadline = time.monotonic() + 120
++        while not obs and time.monotonic() < deadline:
++            time.sleep(3)
++            obs = [o for o in _iter_observations(langfuse, auth, canary_host,
++                                                 from_start)
++                   if o.get("traceId") == trace_id]
++        if not obs:
++            problems.append("canary not visible after 120s (is the "
++                            "x-langfuse-ingestion-version header honoured?)")
++        else:
++            o = obs[0]
++            md = o.get("metadata") or {}
++            expected = {
++                "type": (o.get("type"), "GENERATION"),
++                "model": (o.get("model"), "claude-opus-4-8"),
++                "userId": (o.get("userId"), canary_host),
++                "sessionId": (o.get("sessionId"), sid),
++                "traceName": (o.get("traceName"), "ccusage:selftest"),
++                "tags": (o.get("tags"), ["project:selftest"]),
++                "metadata.source": (md.get("source"), "selftest"),
++                "metadata.sessionId": (md.get("sessionId"), sid),
++                "startTime": (o.get("startTime", "")[:16],
++                              row["firstActivity"][:16]),
++                "tokens": (_tokens_from_usage_details(
++                    o.get("usageDetails") or {}),
++                    {f: units[0]["models"]["claude-opus-4-8"][f]
++                     for f in TOKEN_FIELDS}),
++            }
++            problems += [f"{k}: got {got!r}, expected {want!r}"
++                         for k, (got, want) in expected.items()
++                         if got != want]
++            if not o.get("totalCost"):
++                problems.append("totalCost is 0: Langfuse did not price "
++                                "the usage keys")
++    finally:
++        try:
++            _delete_traces(langfuse, auth, [trace_id], canary_host,
++                           from_start)
++        except (requests.RequestException, TimeoutError) as exc:
++            problems.append(f"canary trace {trace_id} not deleted: {exc}")
++    for p in problems:
++        sys.stderr.write(f"[ccusage-ship] self-test: {p}\n")
++    if not problems:
++        sys.stderr.write("[ccusage-ship] self-test: OK\n")
++    return 2 if problems else 0
++
++
++def _window_start(units: list[dict[str, Any]], since: str) -> str:
++    """Where to start reading Langfuse: the earliest unit start (a session
++    reported for the window may have begun long before it), a day earlier for
++    clock skew between the machines' local and UTC timestamps."""
++    earliest = min([_ts(u["start"]) for u in units]
++                   + [_ts(f"{since}T00:00:00Z")])
++    return (earliest - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
++
++
++def _run_source(source: str, rows: list[dict[str, Any]], *, host: str,
++                granularity: str, since: str, langfuse: str,
++                auth: tuple[str, str], reship: bool, dry_run: bool,
++                pending: list[dict[str, Any]] | None = None) -> None:
++    units = _units(rows, host, source, granularity)
++    if not units:
++        sys.stderr.write(f"[ccusage-ship] {source}: nothing in the window\n")
++        return
++    from_start = _window_start(units, since)
++    held = list(_iter_observations(langfuse, auth, host, from_start))
++    held += [_as_observation(s) for s in pending or []]
++    shipped = {k: v for k, v in _shipped(iter(held)).items()
++               if k[0] == source}
++
++    if reship:
++        keys = {u["key"] for u in units}
++        doomed = sorted({tid for (_, key, _), e in shipped.items()
++                         if key in keys for tid in e["trace_ids"]})
++        if dry_run:
++            print(json.dumps({"source": source, "delete_traces": doomed},
++                             indent=2))
++            shipped = {}
++        elif doomed:
++            sys.stderr.write(f"[ccusage-ship] {source}: deleting "
++                             f"{len(doomed)} trace(s) to re-ship\n")
++            _delete_traces(langfuse, auth, doomed, host, from_start)
++            shipped = {k: v for k, v in _shipped(
++                _iter_observations(langfuse, auth, host, from_start)).items()
++                if k[0] == source}
++
++    spans, warnings = _plan(units, shipped)
++    for w in warnings:
++        sys.stderr.write(f"[ccusage-ship] {source}: {w}\n")
++    if dry_run:
++        print(json.dumps(_otlp_body(spans), indent=2))
++    elif spans:
++        _ship(langfuse, auth, spans)
++    unit = "session" if granularity == "session" else "day"
++    verb = "would ship" if dry_run else "shipped"
++    sys.stderr.write(
++        f"[ccusage-ship] {source}: {len(units)} {unit}(s) in the window, "
++        f"{verb} {len(spans)} generation(s)\n")
++
++
+ def main(argv: list[str] | None = None) -> int:
+     args = _parse_args(sys.argv[1:] if argv is None else argv)
+     _load_dotenv_best_effort()
+-    langfuse_host, pk, sk, sources = _require_env()
+-    if args.dry_run:
+-        os.environ["TOKEN_USAGE_DRY_RUN"] = "1"
++    langfuse, pk, sk, sources = _require_env()
++    dry_run = args.dry_run or os.environ.get("TOKEN_USAGE_DRY_RUN") == "1"
+     host = os.environ.get("TOKEN_USAGE_HOSTNAME") or socket.gethostname()
++    if args.self_test:
++        try:
++            return _self_test(langfuse, (pk, sk), host)
++        except requests.RequestException as exc:
++            sys.stderr.write(f"[ccusage-ship] self-test: failed: {exc}\n")
++            return 2
+     granularity = (args.granularity
+                    or os.environ.get("CCUSAGE_GRANULARITY") or "session")
+     if granularity not in ("session", "daily"):
+@@ -456,37 +1017,58 @@ def main(argv: list[str] | None = None) -> int:
+         since = (datetime.now(timezone.utc) - timedelta(days=since_days)
+                  ).date().isoformat()
+ 
++    lock = _Lock(_state_dir() / "ship.lock")
++    if not dry_run and not lock.acquire():
++        sys.stderr.write(f"[ccusage-ship] another run holds {lock.path}; "
++                         "exiting\n")
++        return 1
+     failures: list[str] = []
+-    for source in sources:
+-        try:
+-            rows = _ccusage_rows(source, since, granularity)
+-        except subprocess.CalledProcessError as exc:
+-            sys.stderr.write(
+-                f"[ccusage-ship] {source}: ccusage exited "
+-                f"{exc.returncode}\n")
+-            failures.append(source)
+-            continue
+-        except (json.JSONDecodeError, FileNotFoundError) as exc:
+-            sys.stderr.write(f"[ccusage-ship] {source}: {exc}\n")
+-            failures.append(source)
+-            continue
+-        batch = _build_batch(rows, host, source, granularity)
++    try:
++        if args.migrate_host:
++            try:
++                _migrate_legacy(langfuse, (pk, sk), args.migrate_host,
++                                dry_run)
++                return 0
++            except (requests.RequestException, TimeoutError) as exc:
++                sys.stderr.write(f"[ccusage-ship] migrate: failed: {exc}\n")
++                return 2
++        # Before anything else: _shipped ignores legacy traces, so a source
++        # compared while they are still there would ship them a second time.
+         try:
+-            _ship(langfuse_host, pk, sk, batch)
+-        except requests.RequestException as exc:
+-            sys.stderr.write(f"[ccusage-ship] {source}: ship failed: {exc}\n")
+-            failures.append(source)
+-            continue
+-        unit = "session" if granularity == "session" else "day"
+-        sys.stderr.write(
+-            f"[ccusage-ship] {source}: shipped {len(rows)} {unit}(s), "
+-            f"{len(batch)} event(s)\n")
++            migrated = _migrate_legacy(langfuse, (pk, sk), host, dry_run)
++        except (requests.RequestException, TimeoutError) as exc:
++            sys.stderr.write(f"[ccusage-ship] migrate: failed: {exc}; "
++                             "shipping nothing this run\n")
++            return 2
++        for source in sources:
++            try:
++                rows = _ccusage_rows(source, since.replace("-", ""),
++                                     granularity)
++            except subprocess.CalledProcessError as exc:
++                sys.stderr.write(f"[ccusage-ship] {source}: ccusage exited "
++                                 f"{exc.returncode}\n")
++                failures.append(source)
++                continue
++            except (json.JSONDecodeError, FileNotFoundError) as exc:
++                sys.stderr.write(f"[ccusage-ship] {source}: {exc}\n")
++                failures.append(source)
++                continue
++            try:
++                _run_source(source, rows, host=host, granularity=granularity,
++                            since=since, langfuse=langfuse, auth=(pk, sk),
++                            reship=args.reship, dry_run=dry_run,
++                            pending=migrated if dry_run else None)
++            except (requests.RequestException, TimeoutError, ValueError) as exc:
++                sys.stderr.write(f"[ccusage-ship] {source}: failed: {exc}\n")
++                failures.append(source)
++    finally:
++        lock.release()
+ 
+     # Heartbeat only on a fully clean run, so the monitor alerts on any failure
+     # (including the timer not firing at all). Skipped in dry-run.
+-    if not failures:
++    if not failures and not dry_run:
+         heartbeat = os.environ.get("HEARTBEAT_URL")
+-        if heartbeat and os.environ.get("TOKEN_USAGE_DRY_RUN") != "1":
++        if heartbeat:
+             _ping_heartbeat(heartbeat)
+     return 2 if failures else 0
+ 
+diff --git a/shim/test_ccusage_ship.py b/shim/test_ccusage_ship.py
+index 0480182..0c564a7 100644
+--- a/shim/test_ccusage_ship.py
++++ b/shim/test_ccusage_ship.py
+@@ -1,11 +1,13 @@
+-"""Tests for the Langfuse batch format produced by ccusage-ship.py.
++"""Tests for ccusage-ship.py.
+ 
+-These guard the exact shape the dashboard depends on — usageDetails (incl.
+-cache tokens), no costDetails (Langfuse computes cost), the real model name for
+-breakdown-less sources like codex, deterministic ids, and slim tags — for both
+-the default session granularity and daily.
++These guard what the dashboard and Langfuse v4's append-only storage depend
++on: the OTel attributes each generation carries (usage keys per provider, no
++cost, the real model name, user/session/tags/metadata on every span), and the
++comparison with what Langfuse already holds — only the difference is shipped,
++never a record twice.
+ """
+ import importlib.util
++import json
+ from pathlib import Path
+ 
+ import pytest
+@@ -17,32 +19,23 @@ ship = importlib.util.module_from_spec(_spec)
+ _spec.loader.exec_module(ship)
+ 
+ HOST = "test-host"
+-USAGE_KEYS = {
+-    "input", "output",
+-    "cache_creation_input_tokens", "cache_read_input_tokens",
+-}
+ 
+ 
+-def _daily_row():
+-    return {
+-        "date": "2026-06-10",
+-        "modelsUsed": ["claude-opus-4-8"],
+-        "modelBreakdowns": [{
+-            "modelName": "claude-opus-4-8",
+-            "inputTokens": 100, "outputTokens": 200,
+-            "cacheCreationTokens": 300, "cacheReadTokens": 4000,
+-            "cost": 1.23,
+-        }],
+-        "cacheCreationTokens": 300, "cacheReadTokens": 4000,
+-    }
+-
+-
+-def _session_row():
++def _session_row(**tokens):
++    counts = {"inputTokens": 100, "outputTokens": 200,
++              "cacheCreationTokens": 300, "cacheReadTokens": 4000, **tokens}
+     return {
+         "sessionId": "abc-123",
+         "projectPath": "D--source-whisper-dictate",
+         "firstActivity": "2026-06-10T05:00:00.000Z",
+         "lastActivity": "2026-06-10T06:30:00.000Z",
++        "modelBreakdowns": [{"modelName": "claude-opus-4-8", **counts}],
++    }
++
++
++def _daily_row():
++    return {
++        "date": "2026-06-10",
+         "modelBreakdowns": [{
+             "modelName": "claude-opus-4-8",
+             "inputTokens": 100, "outputTokens": 200,
+@@ -51,71 +44,140 @@ def _session_row():
+     }
+ 
+ 
+-def _codex_daily_row():
+-    # codex has no modelBreakdowns; the real model lives in a `models` dict.
++def _codex_session_row():
++    # codex: no firstActivity and no modelBreakdowns; the start is in the
++    # rollout file name and the model in a `models` dict.
+     return {
+-        "date": "2026-06-10",
+-        "models": {"gpt-5.5": {}},
+-        "inputTokens": 10, "outputTokens": 20,
+-        "cacheCreationTokens": 5, "cacheReadTokens": 60,
++        "sessionId": "2026/05/28/rollout-2026-05-28T19-05-55-019e6f8c",
++        "lastActivity": "2026-05-28T20:00:00.000Z",
++        "models": {"gpt-5.5": {"inputTokens": 10, "outputTokens": 20,
++                               "cacheCreationTokens": 0,
++                               "cacheReadTokens": 60}},
++        "inputTokens": 10, "outputTokens": 20, "cacheReadTokens": 60,
+     }
+ 
+ 
+-def _split(batch):
+-    traces = [e for e in batch if e["type"] == "trace-create"]
+-    gens = [e for e in batch if e["type"] == "generation-create"]
+-    return traces, gens
+-
+-
+-# --- session (default) -----------------------------------------------------
++def _spans(rows, source="claude", granularity="session", shipped=None):
++    units = ship._units(rows, HOST, source, granularity)
++    spans, warnings = ship._plan(units, shipped or {})
++    return spans, warnings
++
++
++def _attrs(span):
++    out = {}
++    for a in ship._otel_span(span)["attributes"]:
++        v = a["value"]
++        out[a["key"]] = ([x["stringValue"] for x in v["arrayValue"]["values"]]
++                         if "arrayValue" in v else v["stringValue"])
++    return out
++
++
++def _obs(trace_id, usage, *, oid="o1", model="claude-opus-4-8",
++         source="claude", session="abc-123", end="2026-06-10T06:00:00.000Z"):
++    """A generation as the Observations API v2 returns it."""
++    return {"id": oid, "traceId": trace_id, "model": model,
++            "traceName": f"ccusage:{source}", "sessionId": session,
++            "startTime": "2026-06-10T05:00:00.000Z", "endTime": end,
++            "metadata": {"source": source, "sessionId": session},
++            "usageDetails": usage}
++
++
++# --- what one generation carries ---------------------------------------------
++
++def test_session_generation_carries_trace_fields_on_the_span():
++    spans, _ = _spans([_session_row()])
++    assert len(spans) == 1
++    a = _attrs(spans[0])
++    assert a["langfuse.observation.type"] == "generation"
++    assert a["langfuse.observation.model.name"] == "claude-opus-4-8"
++    # v4 queries observations directly: user, session, name, tags and
++    # metadata must be on the span itself, not only on a trace record.
++    assert a["langfuse.user.id"] == HOST
++    assert a["langfuse.session.id"] == "abc-123"
++    assert a["langfuse.trace.name"] == "ccusage:claude"
++    assert a["langfuse.trace.tags"] == ["project:whisper-dictate"]
++    assert a["langfuse.observation.metadata.source"] == "claude"
++    assert a["langfuse.observation.metadata.sessionId"] == "abc-123"
++    assert a["langfuse.observation.metadata.project"] == \
++        "D--source-whisper-dictate"
++    assert json.loads(a["langfuse.observation.usage_details"]) == {
++        "input": 100, "output": 200, "cache_creation_input_tokens": 300,
++        "cache_read_input_tokens": 4000}
++    assert not any("cost" in k for k in a)  # Langfuse prices it
++
++
++def test_span_ids_and_times_are_valid_otlp():
++    span = ship._otel_span(_spans([_session_row()])[0][0])
++    assert len(span["traceId"]) == 32 and len(span["spanId"]) == 16
++    int(span["traceId"], 16), int(span["spanId"], 16)
++    assert span["startTimeUnixNano"] == "1781067600000000000"
++    assert int(span["endTimeUnixNano"]) > int(span["startTimeUnixNano"])
++
++
++def test_ids_are_deterministic():
++    a, _ = _spans([_session_row()])
++    b, _ = _spans([_session_row()])
++    assert a[0]["unit"]["trace_id"] == b[0]["unit"]["trace_id"]
++    assert a[0]["span_id"] == b[0]["span_id"]
++    # a new target state is a new generation, not the same id re-sent
++    c, _ = _spans([_session_row(outputTokens=999)])
++    assert c[0]["span_id"] != a[0]["span_id"]
++
++
++def test_daily_has_no_session_and_no_tags():
++    spans, _ = _spans([_daily_row()], granularity="daily")
++    a = _attrs(spans[0])
++    assert "langfuse.session.id" not in a and "langfuse.trace.tags" not in a
++    assert a["langfuse.observation.metadata.date"] == "2026-06-10"
++    assert spans[0]["start"] == "2026-06-10T00:00:00Z"
++
++
++def test_codex_start_from_rollout_name_and_real_model():
++    spans, _ = _spans([_codex_session_row()], source="codex")
++    assert spans[0]["start"] == "2026-05-28T19:05:55Z"
++    assert spans[0]["model"] == "gpt-5.5"
++    # OpenAI models are priced under input_cache_read; Anthropic's key name
++    # would leave these tokens worth $0.
++    assert spans[0]["usage"] == {"input": 10, "output": 20,
++                                 "input_cache_read": 60}
+ 
+-def test_session_is_the_default_granularity():
+-    # No granularity arg -> session: a row with only a date and no sessionId
+-    # is skipped, while a session row is shipped.
+-    assert ship._build_batch([_daily_row()], HOST, "claude") == []
+-    assert ship._build_batch([_session_row()], HOST, "claude") != []
+ 
++def test_rows_without_identity_are_skipped():
++    assert _spans([{"firstActivity": "2026-06-10T05:00:00Z"}])[0] == []
++    assert _spans([{"inputTokens": 1}], granularity="daily")[0] == []
+ 
+-def test_session_maps_to_native_langfuse_fields():
+-    batch = ship._build_batch([_session_row()], HOST, "claude")
+-    traces, gens = _split(batch)
+-    body = traces[0]["body"]
+-    assert body["id"] == "ccusage-test-host-claude-sess-abc-123"
+-    assert body["timestamp"] == "2026-06-10T05:00:00.000Z"  # firstActivity
+-    # host -> userId, session -> sessionId, source -> name (all native fields)
+-    assert body["userId"] == HOST
+-    assert body["sessionId"] == "abc-123"
+-    assert body["name"] == "ccusage:claude"
+-    # the only tag is the machine-independent project basename; host/source are
+-    # NOT tags anymore
+-    assert body["tags"] == ["project:whisper-dictate"]
+-    assert HOST not in body["tags"] and "claude" not in body["tags"]
+-    # full path kept in metadata for disambiguation
+-    assert body["metadata"]["project"] == "D--source-whisper-dictate"
+-    assert body["metadata"]["sessionId"] == "abc-123"
+-    g = gens[0]["body"]
+-    assert g["id"] == "ccusage-test-host-claude-sess-abc-123-gen-claude-opus-4-8"
+-    assert g["startTime"] == "2026-06-10T05:00:00.000Z"
+-    assert g["endTime"] == "2026-06-10T06:30:00.000Z"
+-    assert set(g["usageDetails"]) == USAGE_KEYS
+-    assert g["usageDetails"]["cache_read_input_tokens"] == 4000
+-    assert "costDetails" not in g and "usage" not in g
+ 
++def test_one_generation_per_model():
++    row = _session_row()
++    row["modelBreakdowns"].append({"modelName": "claude-haiku-4-5",
++                                   "inputTokens": 1, "outputTokens": 2})
++    spans, _ = _spans([row])
++    assert {s["model"] for s in spans} == {"claude-opus-4-8",
++                                           "claude-haiku-4-5"}
+ 
+-def test_session_without_id_is_skipped():
+-    assert ship._build_batch([{"firstActivity": "x"}], HOST, "claude") == []
+ 
++def test_falls_back_to_source_when_no_model_name_anywhere():
++    row = {"date": "2026-06-10", "inputTokens": 1, "outputTokens": 2}
++    spans, _ = _spans([row], source="mystery", granularity="daily")
++    assert spans[0]["model"] == "mystery"
+ 
+-# --- daily -----------------------------------------------------------------
+ 
+-def test_daily_trace_id_userid_and_no_tags():
+-    batch = ship._build_batch([_daily_row()], HOST, "claude", "daily")
+-    traces, _ = _split(batch)
+-    body = traces[0]["body"]
+-    assert body["id"] == "ccusage-test-host-claude-2026-06-10"
+-    assert body["userId"] == HOST          # host is a userId, not a tag
+-    assert body["tags"] == []              # daily has no project, no tags
+-    assert "sessionId" not in body         # daily isn't a session
++@pytest.mark.parametrize("model,expected", [
++    ("claude-opus-5", "cache_read_input_tokens"),
++    ("claude-haiku-4-5-20251001", "cache_read_input_tokens"),
++    ("anthropic.claude-opus-4-8", "cache_read_input_tokens"),
++    ("anthropic/claude-sonnet-5", "cache_read_input_tokens"),
++    ("gpt-5.5", "input_cache_read"),
++    ("gpt-5.6-sol", "input_cache_read"),
++    ("gpt-5.3-codex-spark", "input_cache_read"),
++    ("openai/gpt-5", "input_cache_read"),
++])
++def test_cache_read_key_matches_the_provider_langfuse_prices(model, expected):
++    """Langfuse prices cache reads under a provider-specific key, and a key it
++    does not price contributes $0 while still showing up as tokens. Emitting
++    the wrong one is silent, so pin the mapping."""
++    details = ship._usage_details(model, {"cacheReadTokens": 7})
++    assert details == {expected: 7}
+ 
+ 
+ @pytest.mark.parametrize("path,expected", [
+@@ -134,67 +196,155 @@ def test_project_label_unifies_across_machines(path, expected):
+     assert ship._project_label(path) == expected
+ 
+ 
+-def test_daily_generation_usagedetails_no_costdetails():
+-    batch = ship._build_batch([_daily_row()], HOST, "claude", "daily")
+-    _, gens = _split(batch)
+-    body = gens[0]["body"]
+-    assert body["model"] == "claude-opus-4-8"
+-    assert set(body["usageDetails"]) == USAGE_KEYS
+-    assert "costDetails" not in body and "usage" not in body
++# --- shipping only the difference ---------------------------------------------
++
++def _trace_id():
++    return ship._units([_session_row()], HOST, "claude", "session")[0][
++        "trace_id"]
++
+ 
++def test_nothing_shipped_when_langfuse_is_up_to_date():
++    held = ship._shipped(iter([_obs(_trace_id(), {
++        "input": 100, "output": 200, "cache_creation_input_tokens": 300,
++        "cache_read_input_tokens": 4000, "total": 4600})]))
++    assert _spans([_session_row()], shipped=held) == ([], [])
+ 
+-def test_codex_uses_real_model_name_so_langfuse_can_price_it():
+-    batch = ship._build_batch([_codex_daily_row()], HOST, "codex", "daily")
+-    _, gens = _split(batch)
+-    body = gens[0]["body"]
+-    assert body["model"] == "gpt-5.5"  # not "codex"/"aggregate"
+-    # OpenAI models are priced under input_cache_read; Anthropic's key name
+-    # would leave these tokens worth $0.
+-    assert body["usageDetails"]["input_cache_read"] == 60
+-    assert "cache_read_input_tokens" not in body["usageDetails"]
+ 
++def test_only_the_growth_is_shipped_dated_from_the_last_end():
++    held = ship._shipped(iter([_obs(_trace_id(), {
++        "input": 60, "output": 200, "cache_creation_input_tokens": 300,
++        "cache_read_input_tokens": 1000})]))
++    spans, _ = _spans([_session_row()], shipped=held)
++    assert spans[0]["usage"] == {"input": 40, "cache_read_input_tokens": 3000}
++    assert spans[0]["start"] == "2026-06-10T06:00:00.000Z"  # previous end
++    assert spans[0]["end"] == "2026-06-10T06:30:00.000Z"
+ 
+-@pytest.mark.parametrize("model,expected", [
+-    ("claude-opus-5", "cache_read_input_tokens"),
+-    ("claude-haiku-4-5-20251001", "cache_read_input_tokens"),
+-    ("anthropic.claude-opus-4-8", "cache_read_input_tokens"),
+-    ("anthropic/claude-sonnet-5", "cache_read_input_tokens"),
+-    ("gpt-5.5", "input_cache_read"),
+-    ("gpt-5.6-sol", "input_cache_read"),
+-    ("gpt-5.3-codex-spark", "input_cache_read"),
+-    ("openai/gpt-5", "input_cache_read"),
+-])
+-def test_cache_read_key_matches_the_provider_langfuse_prices(model, expected):
+-    """Langfuse prices cache reads under a provider-specific key, and a key it
+-    does not price contributes $0 while still showing up as tokens. Emitting
+-    the wrong one is silent, so pin the mapping."""
+-    details = ship._usage_details(model, {"cacheReadTokens": 7})
+-    assert details[expected] == 7
+-    other = ({"cache_read_input_tokens", "input_cache_read"} - {expected}).pop()
+-    assert other not in details
+ 
++def test_deltas_from_several_generations_add_up():
++    tid = _trace_id()
++    held = ship._shipped(iter([
++        _obs(tid, {"input": 50, "output": 100}, oid="a"),
++        _obs(tid, {"input": 50, "output": 100,
++                   "cache_creation_input_tokens": 300,
++                   "cache_read_input_tokens": 4000}, oid="b")]))
++    assert _spans([_session_row()], shipped=held) == ([], [])
++
++
++def test_rows_sharing_an_id_count_once():
++    """The pre-v4 shim re-sent the same id hourly; v4 keeps every copy until
++    they are cleaned up. Counting them all would ship nothing ever again."""
++    tid = _trace_id()
++    full = {"input": 100, "output": 200, "cache_creation_input_tokens": 300,
++            "cache_read_input_tokens": 4000}
++    older = {"input": 90, "output": 200, "cache_creation_input_tokens": 300,
++             "cache_read_input_tokens": 3000}
++    held = ship._shipped(iter([_obs(tid, older), _obs(tid, full),
++                               _obs(tid, full)]))
++    key = ("claude", ("session", "abc-123"), "claude-opus-4-8")
++    assert held[key]["tokens"]["cacheReadTokens"] == 4000
++    assert _spans([_session_row()], shipped=held) == ([], [])
++
++
++def test_legacy_cache_read_key_counts_for_openai_models():
++    """codex data shipped before the per-provider key carries Anthropic's
++    cache-read name; it is still tokens already shipped."""
++    row = _codex_session_row()
++    units = ship._units([row], HOST, "codex", "session")
++    held = ship._shipped(iter([_obs(
++        units[0]["trace_id"], {"input": 10, "output": 20,
++                               "cache_read_input_tokens": 60},
++        model="gpt-5.5", source="codex", session=row["sessionId"])]))
++    assert ship._plan(units, held) == ([], [])
+ 
+-def test_falls_back_to_source_when_no_model_name_anywhere():
+-    row = {"date": "2026-06-10", "inputTokens": 1, "outputTokens": 2}
+-    batch = ship._build_batch([row], HOST, "mystery", "daily")
+-    _, gens = _split(batch)
+-    assert gens[0]["body"]["model"] == "mystery"
+ 
++def test_other_sources_and_sessions_do_not_count():
++    tid = _trace_id()
++    held = ship._shipped(iter([
++        _obs(tid, {"input": 100}, oid="x", source="codex"),
++        _obs(tid, {"input": 100}, oid="y", session="other")]))
++    spans, _ = _spans([_session_row()], shipped=held)
++    assert spans[0]["usage"]["input"] == 100
+ 
+-def test_one_generation_per_model_breakdown():
+-    row = _daily_row()
+-    row["modelBreakdowns"].append({
+-        "modelName": "claude-haiku-4-5",
+-        "inputTokens": 1, "outputTokens": 2,
+-        "cacheCreationTokens": 0, "cacheReadTokens": 0, "cost": 0.01,
+-    })
+-    _, gens = _split(ship._build_batch([row], HOST, "claude", "daily"))
+-    assert {g["body"]["model"] for g in gens} == {
+-        "claude-opus-4-8", "claude-haiku-4-5"}
+ 
++def test_more_in_langfuse_than_ccusage_warns_and_ships_the_rest():
++    held = ship._shipped(iter([_obs(_trace_id(), {
++        "input": 500, "output": 100})]))
++    spans, warnings = _spans([_session_row()], shipped=held)
++    assert len(warnings) == 1 and "--reship" in warnings[0]
++    assert "input" not in spans[0]["usage"]
++    assert spans[0]["usage"]["output"] == 100
+ 
+-def test_daily_rows_without_date_are_skipped():
+-    assert ship._build_batch([{"inputTokens": 1}], HOST, "claude", "daily") == []
++
++def test_daily_units_match_on_date():
++    units = ship._units([_daily_row()], HOST, "claude", "daily")
++    obs = _obs(units[0]["trace_id"], {"input": 100, "output": 200,
++                                      "cache_creation_input_tokens": 300,
++                                      "cache_read_input_tokens": 4000})
++    obs.pop("sessionId")
++    obs["metadata"] = {"source": "claude", "date": "2026-06-10"}
++    assert ship._plan(units, ship._shipped(iter([obs]))) == ([], [])
++
++
++def test_window_starts_at_the_earliest_session_start():
++    units = ship._units([_codex_session_row()], HOST, "codex", "session")
++    assert ship._window_start(units, "2026-06-01") == "2026-05-27T19:05:55Z"
++
++
++# --- HTTP ---------------------------------------------------------------------
++
++class _Resp:
++    def __init__(self, status=200, body=None):
++        self.status_code, self._body, self.text = status, body or {}, ""
++
++    def json(self):
++        return self._body
++
++    def raise_for_status(self):
++        if self.status_code >= 400:
++            raise ship.requests.HTTPError(str(self.status_code))
++
++
++def test_ship_posts_otlp_with_the_v4_header(monkeypatch):
++    calls = []
++    monkeypatch.setattr(ship.requests, "request",
++                        lambda m, url, **kw: calls.append((m, url, kw))
++                        or _Resp())
++    spans, _ = _spans([_session_row()])
++    ship._ship("https://lf.example", ("pk", "sk"), spans)
++    method, url, kw = calls[0]
++    assert (method, url) == ("POST",
++                             "https://lf.example/api/public/otel/v1/traces")
++    assert kw["headers"] == {"x-langfuse-ingestion-version": "4"}
++    assert kw["json"]["resourceSpans"][0]["scopeSpans"][0]["spans"]
++
++
++def test_ship_raises_on_rejected_spans(monkeypatch):
++    monkeypatch.setattr(ship.requests, "request", lambda *a, **k: _Resp(
++        body={"partialSuccess": {"rejectedSpans": 1, "errorMessage": "bad"}}))
++    with pytest.raises(ship.requests.HTTPError):
++        ship._ship("https://lf.example", ("pk", "sk"),
++                   _spans([_session_row()])[0])
++
++
++def test_observations_follow_the_cursor(monkeypatch):
++    pages = [_Resp(body={"data": [{"id": "1"}], "meta": {"cursor": "c2"}}),
++             _Resp(body={"data": [{"id": "2"}], "meta": {}})]
++    seen = []
++    monkeypatch.setattr(ship.requests, "request",
++                        lambda m, url, **kw: seen.append(dict(kw["params"]))
++                        or pages.pop(0))
++    got = list(ship._iter_observations("https://lf", ("p", "s"), HOST, "x"))
++    assert [o["id"] for o in got] == ["1", "2"]
++    assert "cursor" not in seen[0] and seen[1]["cursor"] == "c2"
++    assert seen[0]["userId"] == HOST and seen[0]["type"] == "GENERATION"
++
++
++def test_lock_is_exclusive_and_released(tmp_path):
++    a, b = ship._Lock(tmp_path / "l"), ship._Lock(tmp_path / "l")
++    assert a.acquire() and not b.acquire()
++    a.release()
++    assert b.acquire()
++    b.release()
+ 
+ 
+ def test_ccusage_subprocess_is_windowless_on_windows():
+@@ -208,19 +358,17 @@ def test_ccusage_subprocess_is_windowless_on_windows():
+ 
+ 
+ def test_heartbeat_pings_url_and_swallows_errors(monkeypatch):
+-    # success ping hits exactly the configured URL
+     calls = []
+ 
+-    class _Resp:
++    class _Ok:
+         def raise_for_status(self):
+             pass
+ 
+     monkeypatch.setattr(ship.requests, "get",
+-                        lambda url, timeout=None: calls.append(url) or _Resp())
++                        lambda url, timeout=None: calls.append(url) or _Ok())
+     ship._ping_heartbeat("https://hc.example/abc")
+     assert calls == ["https://hc.example/abc"]
+ 
+-    # a broken monitor must never propagate out of the run
+     def _boom(*a, **k):
+         raise ship.requests.RequestException("monitor down")
+ 

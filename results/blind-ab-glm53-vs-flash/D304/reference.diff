@@ -1,0 +1,528 @@
+diff --git a/USAGE.md b/USAGE.md
+index 067dd07..96b19d3 100644
+--- a/USAGE.md
++++ b/USAGE.md
+@@ -10,7 +10,7 @@ Two commands per machine, and the difference matters:
+ 
+ | | Does | When |
+ | --- | --- | --- |
+-| `setup.sh` / `install.ps1` | Installs packages and system settings: on Linux, switches the system half (`nix/system/`). Needs sudo. | Once, on a new machine; again when a step or the system half changes |
++| `setup.sh` / `install.ps1` | Installs packages and system settings: on Linux, switches the system half (`nix/system/`). Needs sudo. | Once, on a new machine; again when a new shell says `main` changed it |
+ | `deploy.sh` / `deploy.ps1` | Puts the configuration in place: on Linux, switches the Home Manager generation. No sudo. | After every edit |
+ 
+ Both are safe to run again, and on Linux both refuse the other machine's target: the
+@@ -143,6 +143,21 @@ the shell says so, on Windows too:
+ devsetup: flake.lock on main is 6 days old — the update pipeline may be failing
+ ```
+ 
++`profile-update` never runs `setup.sh`, so the same check also asks what `main` wants of
++it: the store path `main`'s system half evaluates to, against system-manager's active
++generation, and a fingerprint of the scripts only `setup.sh` runs
++(`common/setup-fingerprint.sh`), against the one `setup.sh` recorded in
++`~/.local/state/devsetup/setup-applied` when it last finished. Either differing, or no
++active system generation at all, gives:
++
++```text
++devsetup: main changes what setup.sh provisions here (system half, setup scripts) — run bash wsl2/setup.sh in a clone of main
++```
++
++`profile-update` records what the `main` it deployed wants, so the shell it reloads into
++says so at once; only `setup.sh` marks that work done. A machine that has never run
++`setup.sh` since the record existed gets the notice once.
++
+ The pipeline moves nixpkgs at most twice a day. `profile-update --latest` asks it to
+ move now: it starts `update-lock.yml` forced (with `gh`), waits while CI validates both
+ hosts and merges, and deploys `main` only once that run has passed. A failed run leaves
+@@ -157,7 +172,9 @@ Git tracks. A shell started before a switch says so once and asks for `exec zsh`
+ On Windows, `profile-update` still pulls `main` into a runtime clone and deploys it.
+ `DEVSETUP_RUNTIME_REPO` moves that clone; it has to be a real environment variable set
+ before the session starts, `setx DEVSETUP_RUNTIME_REPO <path>` and then a new PowerShell,
+-because `profile.d/31-profile-update.ps1` reads it while the profile loads.
++because `profile.d/31-profile-update.ps1` reads it while the profile loads. `install.ps1`
++is the Windows `setup.sh`: it stamps its own Git blob when it finishes, and while `main`'s
++`install.ps1` is another, new shells say `devsetup: main changes what install.ps1 sets up`.
+ 
+ The agent CLIs are updated separately, on Linux: `update-agents` (also `agents-update`)
+ updates Claude Code, omp, Codex, Pi and the Pi packages, refreshes the sandbox
+diff --git a/common/setup-fingerprint.sh b/common/setup-fingerprint.sh
+new file mode 100755
+index 0000000..2203d4c
+--- /dev/null
++++ b/common/setup-fingerprint.sh
+@@ -0,0 +1,20 @@
++#!/bin/bash
++# The fingerprint of what setup.sh provisions outside Nix for one target: one hash over
++# the scripts only setup.sh runs. setup.sh records it for its own tree when it finishes;
++# the update check computes it for main's store copy, and a difference is the
++# "run setup.sh" notice (common/zsh/profile-update.zsh). The system half is not in it:
++# that check compares system-manager's active generation with main's directly.
++#
++# Left out on purpose: deploy.sh and what it reads, which profile-update runs; the
++# agent CLIs' versions, which update-agents keeps; and the agent access material, which
++# `sandbox servers` and `sandbox kube` refresh on their own.
++#
++#   bash common/setup-fingerprint.sh <root> <wsl2|ubuntu26.04>
++set -euo pipefail
++export LC_ALL=C
++
++root="$1" target="$2"
++cd "$root"
++files=(common/setup.sh common/setup-*.sh common/apt-keys.sh "$target/setup.sh" "$target/setup-target.sh")
++[[ -f "$target/vendor-apps.sh" ]] && files+=("$target/vendor-apps.sh")
++sha256sum -- "${files[@]}" | sha256sum | cut -d' ' -f1
+diff --git a/common/setup.sh b/common/setup.sh
+index 17aa63f..bf4fd92 100644
+--- a/common/setup.sh
++++ b/common/setup.sh
+@@ -114,6 +114,16 @@ step "Deploy the configuration (common/ + $target/)"
+ deploy_status=0
+ bash "$ROOT/common/deploy.sh" "$target" || deploy_status=$?
+ 
++# What this run provisioned, for the update check's "run setup.sh" notice. Recorded with
++# warnings too: the summary below names what to repeat, and the system half's notice
++# follows system-manager's active generation rather than this record.
++setup_record="${XDG_STATE_HOME:-$HOME/.local/state}/devsetup/setup-applied"
++if fingerprint="$(bash "$ROOT/common/setup-fingerprint.sh" "$ROOT" "$target")"; then
++    mkdir -p "${setup_record%/*}" && printf 'setup=%s\n' "$fingerprint" > "$setup_record"
++else
++    warn "could not record what this run provisioned; new shells will keep asking for setup.sh"
++fi
++
+ warn_summary
+ rm -f -- "$DEVSETUP_WARN_LOG"
+ exit "$deploy_status"
+diff --git a/common/zsh/profile-update.zsh b/common/zsh/profile-update.zsh
+index 70273d6..2e50a97 100644
+--- a/common/zsh/profile-update.zsh
++++ b/common/zsh/profile-update.zsh
+@@ -17,6 +17,13 @@
+ # an automated pipeline; when main's lock is older than a few days, that pipeline is
+ # likely failing, and the notice says so.
+ #
++# And it asks what main wants of setup.sh, which profile-update does not run: the store
++# path main's system half evaluates to, against system-manager's active generation, and
++# the fingerprint of main's setup scripts (common/setup-fingerprint.sh), against the one
++# setup.sh recorded when it last finished. Either differing is the "run setup.sh"
++# notice. Only setup.sh writes its record; the check and profile-update write what main
++# wants, never what is applied.
++#
+ # Every deploy appends what it changed to ${XDG_STATE_HOME:-~/.local/state}/devsetup/
+ # profile-update.log, dependencies by name and version too; `profile-update log` shows it.
+ # The screen gets one line per step, as common/log.sh prints them; what the steps print
+@@ -24,7 +31,9 @@
+ #
+ # State in ${XDG_CACHE_HOME:-~/.cache}/devsetup/update-check: at, flake (the one
+ # checked), remote (the store path its main evaluates to), locked (when main's nixpkgs
+-# input was locked, in epoch seconds). The host's name is the generation's own
++# input was locked, in epoch seconds), system (main's system half) and setup (main's
++# setup fingerprint). setup.sh's own record is ${XDG_STATE_HOME:-~/.local/state}/
++# devsetup/setup-applied. The host's name is the generation's own
+ # (~/.config/devsetup/host).
+ 
+ zmodload -F zsh/datetime p:EPOCHSECONDS b:strftime 2>/dev/null
+@@ -34,6 +43,9 @@ _zsh_devsetup_check_file="$_zsh_devsetup_state_dir/update-check"
+ _zsh_devsetup_check_lock="$_zsh_devsetup_state_dir/update-check.lock"
+ _zsh_profile_update_log="${XDG_STATE_HOME:-$HOME/.local/state}/devsetup/profile-update.log"
+ _zsh_profile_deploy_log="${XDG_STATE_HOME:-$HOME/.local/state}/devsetup/deploy.log"
++_zsh_devsetup_setup_record="${XDG_STATE_HOME:-$HOME/.local/state}/devsetup/setup-applied"
++# The system half's active generation, which system-manager moves when it activates.
++_zsh_devsetup_system_profile=/nix/var/nix/profiles/system-manager-profiles/system-manager
+ # Often enough to see each of the lock's twice-daily moves within hours of it.
+ _zsh_profile_update_frequency_seconds=21600
+ # Main's nixpkgs lock older than this many days raises the stalled-pipeline notice.
+@@ -147,7 +159,7 @@ _zsh_profile_update_wait_for_nix() {
+ # --latest first has the lock pipeline update nixpkgs now rather than at its next 11-hour
+ # mark, and deploys once that update has been validated and merged.
+ profile-update() {
+-  local before after flake metadata locked
++  local before after flake metadata locked host
+ 
+   if [[ "$*" == log ]]; then
+     _zsh_profile_update_show_log
+@@ -174,16 +186,22 @@ profile-update() {
+   _zsh_profile_sandbox_doctor
+ 
+   # The deploy just did what the check looks for: main is what is deployed now, and the
+-  # metadata of the main it fetched says when its nixpkgs was locked. A stale age kept
+-  # here would raise the stalled-pipeline notice until the next check, six hours out.
+-  # Without an answer (offline), the age the last check found stays.
++  # metadata of the main it fetched says when its nixpkgs was locked and what it wants
++  # of setup.sh. A stale answer kept here would raise or hide notices until the next
++  # check, six hours out. Without an answer (offline), what the last check found stays.
+   metadata="$(nix flake metadata --json "$flake" 2>/dev/null)" || metadata=""
+   locked="$(_zsh_profile_update_locked "$metadata")"
+   _zsh_devsetup_load_check
+   [[ "${_zsh_devsetup_check[flake]-}" == "$flake" ]] || _zsh_devsetup_check=()
++  host="$(<"${XDG_CONFIG_HOME:-$HOME/.config}/devsetup/host")" 2>/dev/null || host=""
++  reply=()
++  [[ -n "$host" && -n "$metadata" ]] && _zsh_profile_update_setup_wanted "$flake" "$host"
++  local -A wanted=(system "" setup "" "${reply[@]}")
+   _zsh_devsetup_write_kv "$_zsh_devsetup_check_file" \
+     at "$(_zsh_devsetup_now)" flake "$flake" remote "$(_zsh_devsetup_generation)" \
+-    locked "${locked:-${_zsh_devsetup_check[locked]-}}"
++    locked "${locked:-${_zsh_devsetup_check[locked]-}}" \
++    system "${wanted[system]:-${_zsh_devsetup_check[system]-}}" \
++    setup "${wanted[setup]:-${_zsh_devsetup_check[setup]-}}"
+ 
+   after="$(readlink -f ~/.nix-profile 2>/dev/null)"
+   _zsh_profile_version_changes "$before" "$after"
+@@ -195,7 +213,8 @@ profile-update() {
+   # returns. Only an interactive shell with NO jobs may do that — a script must get
+   # its control flow back, and exec would silently orphan background or suspended
+   # jobs out of the job table. $jobtexts, not $(jobs): command substitution runs in a
+-  # subshell whose job table is not this shell's.
++  # subshell whose job table is not this shell's. The new shell's first prompt gives the
++  # notices, the setup.sh one among them.
+   zmodload -F zsh/parameter p:jobtexts 2>/dev/null
+   if [[ -o interactive ]] && (( ${#jobtexts} == 0 )); then
+     print -r -- "Profile updated — reloading this shell."
+@@ -205,6 +224,7 @@ profile-update() {
+   # message is enough, so disarm it for this session.
+   add-zsh-hook -d precmd _zsh_profile_drift_check 2>/dev/null
+   print -r -- "Profile updated. Run 'exec zsh' to load it into this shell (jobs are still attached to this one)."
++  _zsh_profile_update_notify
+ }
+ 
+ # Same command under both word orders — muscle memory differs between machines.
+@@ -391,15 +411,19 @@ _zsh_profile_update_evaluate() {
+     remote="$(nix eval --refresh --raw \
+       "$flake#homeConfigurations.$host.activationPackage.outPath" 2>/dev/null)" \
+       || remote=""
++    reply=()
+     if [[ "$remote" == /* ]]; then
+       metadata="$(nix flake metadata --json --refresh "$flake" 2>/dev/null)" || metadata=""
+       locked="$(_zsh_profile_update_locked "$metadata")"
++      _zsh_profile_update_setup_wanted "$flake" "$host"
+     fi
++    local -A wanted=(system "" setup "" "${reply[@]}")
+     # A record written since the lock was taken is profile-update's, for a newer main
+     # than this evaluation saw; it stands.
+     if [[ "$remote" == /* && ! "$_zsh_devsetup_check_file" -nt "$_zsh_devsetup_check_lock" ]]; then
+       _zsh_devsetup_write_kv "$_zsh_devsetup_check_file" \
+-        at "$(_zsh_devsetup_now)" flake "$flake" remote "$remote" locked "$locked"
++        at "$(_zsh_devsetup_now)" flake "$flake" remote "$remote" locked "$locked" \
++        system "${wanted[system]}" setup "${wanted[setup]}"
+     fi
+   } always {
+     rmdir "$_zsh_devsetup_check_lock" 2>/dev/null
+@@ -416,6 +440,43 @@ _zsh_profile_update_locked() {
+   print -r -- "${${metadata#*\"lastModified\":}%%[^0-9]*}"
+ }
+ 
++# What main wants of setup.sh on this host, into $reply as key value pairs: system, the
++# store path main's system half evaluates to, and setup, the fingerprint of main's setup
++# scripts by main's own common/setup-fingerprint.sh. Either is empty when it cannot be
++# had: offline, or a main from before the fingerprint. The source is prefetch's, not the
++# metadata's path: with lazy trees that path names a store object that was never written.
++_zsh_profile_update_setup_wanted() {
++  local flake="$1" host="$2" system="" setup="" src
++  system="$(nix eval --raw "$flake#systemConfigs.$host.outPath" 2>/dev/null)" || system=""
++  [[ "$system" == /* ]] || system=""
++  src="$(nix flake prefetch --json "$flake" 2>/dev/null | jq -r '.storePath // empty' 2>/dev/null)" || src=""
++  if [[ "$src" == /* && -f "$src/common/setup-fingerprint.sh" ]]; then
++    setup="$(bash "$src/common/setup-fingerprint.sh" "$src" "$(_zsh_profile_target)" 2>/dev/null)" \
++      || setup=""
++  fi
++  reply=(system "$system" setup "$setup")
++}
++
++# "Run setup.sh", when main's system half is not the active one, or main's setup scripts
++# are not the ones setup.sh last finished with. No active system generation at all is
++# a system half setup.sh has not applied: it goes on past a failed switch and still
++# records its scripts.
++_zsh_profile_update_setup_notice() {
++  local system="${_zsh_devsetup_check[system]-}" setup="${_zsh_devsetup_check[setup]-}"
++  local -a what
++  if [[ "$system" == /* ]] \
++      && { [[ ! -e "$_zsh_devsetup_system_profile" ]] || [[ "$system" != "${_zsh_devsetup_system_profile:A}" ]]; }; then
++    what+=("system half")
++  fi
++  if [[ -n "$setup" ]]; then
++    local -A applied
++    _zsh_devsetup_read_kv "$_zsh_devsetup_setup_record" && applied=("${reply[@]}")
++    [[ "${applied[setup]-}" == "$setup" ]] || what+=("setup scripts")
++  fi
++  (( ${#what} )) || return 0
++  print -P "%F{yellow}devsetup: main changes what setup.sh provisions here (${(j:, :)what})%f — run %F{cyan}bash $(_zsh_profile_target)/setup.sh%f in a clone of main"
++}
++
+ # Due without an answer for this flake from the last day. An answer is a generation's
+ # path; anything else in the record is no answer.
+ _zsh_profile_update_due() {
+@@ -433,6 +494,7 @@ _zsh_profile_update_notify() {
+   if [[ "$remote" != "${_zsh_devsetup_hm_activated:A}" ]]; then
+     print -P "%F{yellow}devsetup: main holds changes for this machine%f — run %F{cyan}profile-update%f"
+   fi
++  _zsh_profile_update_setup_notice
+   if [[ "$locked" == <-> ]]; then
+     age=$(( $(_zsh_devsetup_now) - locked ))
+     if (( age > _zsh_profile_update_stale_days * 86400 )); then
+diff --git a/scripts/test-profile-update.zsh b/scripts/test-profile-update.zsh
+index a90074f..f0af331 100644
+--- a/scripts/test-profile-update.zsh
++++ b/scripts/test-profile-update.zsh
+@@ -23,10 +23,12 @@ add-zsh-hook() { print -r -- "add-zsh-hook $*" >> "$TEST_ROOT/hooks.log"; }
+ autoload() { :; }
+ 
+ # nix records its calls. `nix eval` answers with what $TEST_ROOT/remote holds, or fails
+-# when it is absent, as offline. `nix flake metadata` answers with a lock whose nixpkgs
+-# was locked at the time $TEST_ROOT/locked holds, after another input's, or without a
+-# nixpkgs node when it is absent. `nix run` is the deploy: it points the profile at the new generation, or
+-# fails while $TEST_ROOT/deploy-fails exists.
++# when it is absent, as offline; for the system half, with $TEST_ROOT/system-remote. `nix
++# flake metadata` answers with a lock whose nixpkgs was locked at the time
++# $TEST_ROOT/locked holds, after another input's, or without a nixpkgs node when it is
++# absent. `nix flake prefetch` names the source $TEST_ROOT/source holds. `nix run` is the
++# deploy: it points the profile at the new generation, or fails while
++# $TEST_ROOT/deploy-fails exists.
+ mkdir -p "$TEST_ROOT/bin" "$XDG_STATE_HOME/nix/profiles" "$XDG_STATE_HOME/home-manager/gcroots" \
+   "$XDG_CONFIG_HOME/devsetup" \
+   "$TEST_ROOT/gen-old" "$TEST_ROOT/gen-new"
+@@ -35,8 +37,16 @@ cat > "$TEST_ROOT/bin/nix" <<EOF
+ echo "nix \$*" >> "$TEST_ROOT/nix.log"
+ [[ -n "\${STUB_SLOW-}" ]] && sleep 2
+ case "\$1" in
+-  eval) [[ -f "$TEST_ROOT/remote" ]] && cat "$TEST_ROOT/remote" || exit 1 ;;
+-  flake) [[ -f "$TEST_ROOT/locked" ]] || { echo '{"lastModified":1,"locks":{"nodes":{"root":{}}}}'; exit 0; }
++  eval) if [[ "\$*" == *systemConfigs* ]]; then
++          [[ -f "$TEST_ROOT/system-remote" ]] && cat "$TEST_ROOT/system-remote" || exit 1
++        else
++          [[ -f "$TEST_ROOT/remote" ]] && cat "$TEST_ROOT/remote" || exit 1
++        fi ;;
++  flake) if [[ "\$2" == prefetch ]]; then
++           [[ -f "$TEST_ROOT/source" ]] || exit 1
++           printf '{"storePath":"%s"}\n' "\$(cat "$TEST_ROOT/source")"; exit 0
++         fi
++         [[ -f "$TEST_ROOT/locked" ]] || { echo '{"lastModified":1,"locks":{"nodes":{"root":{}}}}'; exit 0; }
+          printf '{"lastModified":1,"locks":{"nodes":{"home-manager":{"locked":{"lastModified":2}},"nixpkgs":{"locked":{"lastModified":%s,"type":"github"}},"root":{"inputs":{"nixpkgs":"nixpkgs"}}}}}\n' "\$(cat "$TEST_ROOT/locked")" ;;
+   run) [[ -e "$TEST_ROOT/deploy-fails" ]] && exit 1
+        ln -sfn "$TEST_ROOT/gen-new" "$XDG_STATE_HOME/nix/profiles/home-manager"
+@@ -127,6 +137,51 @@ ln -sfn "$TEST_ROOT/gen-new" "$XDG_STATE_HOME/nix/profiles/home-manager"
+   || fail "a profile without a finished activation silenced the notice"
+ ln -sfn "$TEST_ROOT/gen-old" "$XDG_STATE_HOME/nix/profiles/home-manager"
+ 
++# What main wants of setup.sh, which profile-update does not run: main's system half
++# against system-manager's active generation, and main's setup scripts against the
++# fingerprint setup.sh recorded when it last finished.
++_zsh_devsetup_system_profile="$TEST_ROOT/system-profile"
++mkdir -p "$TEST_ROOT/sys-old" "$TEST_ROOT/sys-new"
++ln -sfn "$TEST_ROOT/sys-old" "$_zsh_devsetup_system_profile"
++src="$TEST_ROOT/main-src"
++mkdir -p "$src/common" "$src/wsl2" "$src/ubuntu26.04"
++cp "$ROOT"/common/setup*.sh "$ROOT/common/apt-keys.sh" "$src/common/"
++for t in wsl2 ubuntu26.04; do cp "$ROOT/$t"/setup*.sh "$ROOT/$t"/vendor-apps.sh(N) "$src/$t/"; done
++applied="$XDG_STATE_HOME/devsetup/setup-applied"
++setup_wants() { bash "$src/common/setup-fingerprint.sh" "$src" "$(_zsh_profile_target)"; }
++print -r -- "$src" > "$TEST_ROOT/source"
++print -r -- "$TEST_ROOT/sys-old" > "$TEST_ROOT/system-remote"
++print -r -- "$TEST_ROOT/gen-old" > "$TEST_ROOT/remote"
++check
++grep -Fxq "system=$TEST_ROOT/sys-old" "$XDG_CACHE_HOME/devsetup/update-check" || fail "main's system half not kept"
++grep -Fxq "setup=$(setup_wants)" "$XDG_CACHE_HOME/devsetup/update-check" || fail "main's setup fingerprint not kept"
++# setup.sh has never recorded a run: its scripts are due.
++[[ "$(_zsh_profile_update_notify)" == *"setup.sh provisions here (setup scripts)"*"$(_zsh_profile_target)/setup.sh"* ]] \
++  || fail "no setup notice without a recorded run: $(_zsh_profile_update_notify)"
++[[ "$(_zsh_profile_update_notify)" != *"main holds changes"* ]] || fail "the setup notice raised the deploy notice"
++mkdir -p "${applied:h}"; print -r -- "setup=$(setup_wants)" > "$applied"
++[[ -z "$(_zsh_profile_update_notify)" ]] || fail "setup notice although setup.sh ran main's scripts"
++# Main's system half moves on, then a setup script changes too.
++print -r -- "$TEST_ROOT/sys-new" > "$TEST_ROOT/system-remote"
++check
++[[ "$(_zsh_profile_update_notify)" == *"(system half)"* ]] || fail "no notice for a new system half: $(_zsh_profile_update_notify)"
++print -r -- '# changed' >> "$src/$(_zsh_profile_target)/setup-target.sh"
++check
++[[ "$(_zsh_profile_update_notify)" == *"(system half, setup scripts)"* ]] \
++  || fail "no notice for changed setup scripts: $(_zsh_profile_update_notify)"
++# No active system generation is a system half setup.sh never applied, though its
++# scripts are recorded: it goes on past a failed switch.
++print -r -- "setup=$(setup_wants)" > "$applied"
++rm "$_zsh_devsetup_system_profile"
++[[ "$(_zsh_profile_update_notify)" == *"(system half)"* ]] || fail "a missing system profile is not due: $(_zsh_profile_update_notify)"
++# setup.sh ran main: the active system half and its record are main's.
++ln -sfn "$TEST_ROOT/sys-new" "$_zsh_devsetup_system_profile"
++print -r -- "setup=$(setup_wants)" > "$applied"
++[[ -z "$(_zsh_profile_update_notify)" ]] || fail "setup notice after setup.sh ran main"
++rm "$TEST_ROOT/source" "$TEST_ROOT/system-remote"
++print -r -- "$TEST_ROOT/gen-new" > "$TEST_ROOT/remote"
++check
++
+ # Offline the evaluation fails, and the last answer stays; the lock is not asked for.
+ rm -f "$TEST_ROOT/remote"
+ print -r -- 1 > "$TEST_ROOT/locked"
+@@ -178,7 +233,7 @@ STUB_SLOW=1 _zsh_profile_update_prompt
+ [[ -d "$XDG_CACHE_HOME/devsetup/update-check.lock" ]] || fail "the check went to the background without its lock"
+ _zsh_profile_update_prompt
+ [[ ! -s "$TEST_ROOT/hooks.log" ]] || fail "the next prompt took a starting check for a finished one"
+-for _ in {1..50}; do [[ -d "$XDG_CACHE_HOME/devsetup/update-check.lock" ]] || break; sleep 0.1; done
++for _ in {1..150}; do [[ -d "$XDG_CACHE_HOME/devsetup/update-check.lock" ]] || break; sleep 0.1; done
+ [[ ! -d "$XDG_CACHE_HOME/devsetup/update-check.lock" ]] || fail "the background check kept its lock"
+ unset _zsh_profile_update_started
+ 
+@@ -220,6 +275,17 @@ grep -Fxq "sandbox doctor" "$TEST_ROOT/nix.log" || fail "sandbox doctor not run
+ [[ "$out" == *"Profile updated. Run 'exec zsh'"* ]] || fail "reload instruction: $out"
+ grep -Fxq "remote=$TEST_ROOT/gen-new" "$XDG_CACHE_HOME/devsetup/update-check" || fail "check not reset to the deployed generation"
+ [[ -z "$(_zsh_profile_update_notify)" ]] || fail "notice right after profile-update"
++# profile-update records what the main it deployed wants of setup.sh, and says so, but
++# never marks setup.sh's work as done.
++print -r -- "$src" > "$TEST_ROOT/source"
++print -r -- "$TEST_ROOT/sys-next" > "$TEST_ROOT/system-remote"
++recorded="$(<"$applied")"
++out="$(profile-update 2>&1)" || fail "profile-update: $out"
++grep -Fxq "system=$TEST_ROOT/sys-next" "$XDG_CACHE_HOME/devsetup/update-check" || fail "profile-update did not keep main's system half"
++[[ "$out" == *"setup.sh provisions here (system half)"* ]] || fail "profile-update did not ask for setup.sh: $out"
++[[ "$(<"$applied")" == "$recorded" ]] || fail "profile-update wrote setup.sh's record"
++rm "$TEST_ROOT/source" "$TEST_ROOT/system-remote"
++ln -sfn "$TEST_ROOT/sys-next" "$_zsh_devsetup_system_profile"
+ # Offline, the deploy has no metadata to read the lock time from, so the one the last
+ # check found survives the deploy's record.
+ _zsh_devsetup_write_kv "$XDG_CACHE_HOME/devsetup/update-check" \
+diff --git a/scripts/test-setup-fingerprint.sh b/scripts/test-setup-fingerprint.sh
+new file mode 100755
+index 0000000..4d267fd
+--- /dev/null
++++ b/scripts/test-setup-fingerprint.sh
+@@ -0,0 +1,36 @@
++#!/usr/bin/env bash
++# Functional test for common/setup-fingerprint.sh: the fingerprint moves with the scripts
++# only setup.sh runs, for that target, and with nothing deploy runs or the other target's.
++set -euo pipefail
++
++ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
++TEST_ROOT="$(mktemp -d)"
++trap 'rm -rf -- "$TEST_ROOT"' EXIT
++fail() { echo "setup-fingerprint test failed: $*" >&2; exit 1; }
++
++tree="$TEST_ROOT/tree"
++mkdir -p "$tree/common" "$tree/wsl2" "$tree/ubuntu26.04"
++cp "$ROOT"/common/setup*.sh "$ROOT/common/apt-keys.sh" "$ROOT/common/deploy.sh" "$tree/common/"
++for t in wsl2 ubuntu26.04; do cp "$ROOT/$t"/setup*.sh "$ROOT/$t/deploy.sh" "$tree/$t/"; done
++cp "$ROOT/ubuntu26.04/vendor-apps.sh" "$tree/ubuntu26.04/"
++fp() { (cd /tmp && bash "$ROOT/common/setup-fingerprint.sh" "$tree" "$1"); }
++
++wsl="$(fp wsl2)" ubuntu="$(fp ubuntu26.04)"
++[[ "$wsl" =~ ^[0-9a-f]{64}$ ]] || fail "not a sha256: $wsl"
++[[ "$wsl" != "$ubuntu" ]] || fail "both targets have one fingerprint"
++
++# Deploy's scripts are profile-update's business, not setup.sh's.
++echo '# changed' >> "$tree/common/deploy.sh"
++echo '# changed' >> "$tree/wsl2/deploy.sh"
++[[ "$(fp wsl2)" == "$wsl" ]] || fail "a deploy script moved the setup fingerprint"
++
++# A target's own setup script moves its fingerprint and not the other's.
++echo '# changed' >> "$tree/ubuntu26.04/vendor-apps.sh"
++[[ "$(fp ubuntu26.04)" != "$ubuntu" ]] || fail "vendor-apps.sh did not move the ThinkPad's fingerprint"
++[[ "$(fp wsl2)" == "$wsl" ]] || fail "the ThinkPad's vendor-apps.sh moved the WSL fingerprint"
++
++# A shared setup step moves both, a new one included.
++echo 'true' > "$tree/common/setup-new-step.sh"
++[[ "$(fp wsl2)" != "$wsl" ]] || fail "a new common setup step did not move the fingerprint"
++
++echo "setup-fingerprint tests passed."
+diff --git a/windows11/README.md b/windows11/README.md
+index a8fb665..0a5b4c5 100644
+--- a/windows11/README.md
++++ b/windows11/README.md
+@@ -6,7 +6,7 @@ Developer setup for PowerShell 7.x on Windows 11. The Windows counterpart to the
+ ## Quick Start
+ 
+ ```powershell
+-./install.ps1     # First time only — CLI tools (winget, Chocolatey), PowerShell modules, the Nerd Font, token-usage
++./install.ps1     # First time, and when new shells say main changed it — CLI tools (winget, Chocolatey), PowerShell modules, the Nerd Font, token-usage
+ ./deploy.ps1      # Copy profile + profile.d/ + shared starship.toml into place
+ . $PROFILE        # Reload the current session
+ ```
+diff --git a/windows11/install.ps1 b/windows11/install.ps1
+index 2e21399..6aa4d79 100644
+--- a/windows11/install.ps1
++++ b/windows11/install.ps1
+@@ -1,8 +1,8 @@
+ #requires -Version 7.0
+ # Windows 11 PowerShell — one-time setup.
+ # Installs the modern CLI tools (winget) and PowerShell modules the profile expects.
+-# Run this ONCE on a fresh machine, then run ./deploy.ps1. Idempotent: anything
+-# already present is skipped.
++# Run it on a fresh machine, then run ./deploy.ps1; run it again when new shells say main
++# changed it. Idempotent: anything already present is skipped.
+ [CmdletBinding()]
+ param()
+ 
+@@ -180,4 +180,15 @@ foreach ($m in $modules) {
+ }
+ 
+ Write-Host ''
++# What this run set up, for the profile's "run install.ps1" notice (profile.d/
++# 31-profile-update.ps1): this script's Git blob, which main's copy matches while nothing
++# in it changed.
++$installed = git -C (Split-Path $PSScriptRoot -Parent) hash-object -- windows11/install.ps1 2>$null
++if ($LASTEXITCODE -eq 0 -and $installed) {
++    $cacheDir = Join-Path $env:LOCALAPPDATA 'devsetup'
++    New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
++    $installed | Out-File (Join-Path $cacheDir 'install-applied.stamp') -Encoding utf8NoBOM
++} else {
++    Write-Host '  ! could not record this run; new shells will keep asking for install.ps1' -ForegroundColor Yellow
++}
+ Write-Host '✅ Install complete. Next: ./deploy.ps1' -ForegroundColor Green
+diff --git a/windows11/profile.d/31-profile-update.ps1 b/windows11/profile.d/31-profile-update.ps1
+index 3a7a78f..716d8bb 100644
+--- a/windows11/profile.d/31-profile-update.ps1
++++ b/windows11/profile.d/31-profile-update.ps1
+@@ -16,6 +16,10 @@
+ # Both notices count only commits that touch what deploy.ps1 consumes — a wsl2- or
+ # ubuntu-only change is noise on Windows.
+ #
++# profile-update never runs install.ps1, so another notice asks for it: install.ps1
++# stamps the Git blob of itself when it finishes, and main's install.ps1 being another
++# blob, or no stamp at all, says to run it.
++#
+ # The same check reads when the nixpkgs input in main's flake.lock was locked. An
+ # automated pipeline updates the lock; when it is older than a few days, that pipeline is
+ # likely failing, and a third notice says so.
+@@ -60,6 +64,7 @@ $Global:DevsetupUpdateFrequencyDays  = 1
+ $Global:DevsetupLockedFile           = Join-Path $Global:DevsetupCacheDir 'flake-locked.stamp'
+ # Main's nixpkgs lock older than this many days raises the stalled-pipeline notice.
+ $Global:DevsetupStaleLockDays        = 4
++$Global:DevsetupInstallStampFile     = Join-Path $Global:DevsetupCacheDir 'install-applied.stamp'
+ 
+ function global:Initialize-DevsetupRuntimeRepo {
+     param([string]$SourceRepo = $Global:DevsetupSourceRepo)
+@@ -366,6 +371,22 @@ function global:_devsetup-show-undeployed-notice {
+     Write-Host 'profile-update' -ForegroundColor Cyan
+ }
+ 
++# main's install.ps1 against the one that last finished here. One local git call.
++function global:_devsetup-show-install-notice {
++    $Global:DevsetupInstallChecked = $true
++    $wanted = git -C $Global:DevsetupRepo rev-parse --verify --quiet 'refs/heads/main:windows11/install.ps1' 2>$null
++    if ($LASTEXITCODE -ne 0 -or -not $wanted) { return }
++    $installed = $null
++    if (Test-Path $Global:DevsetupInstallStampFile) {
++        $installed = (Get-Content $Global:DevsetupInstallStampFile -Raw -ErrorAction SilentlyContinue)
++        if ($installed) { $installed = $installed.Trim() }
++    }
++    if ($installed -eq $wanted) { return }
++    Write-Host 'devsetup: main changes what install.ps1 sets up' -ForegroundColor Yellow -NoNewline
++    Write-Host ' — run ' -NoNewline
++    Write-Host (Join-Path $Global:DevsetupRepo 'windows11\install.ps1') -ForegroundColor Cyan
++}
++
+ # A reload (`. $PROFILE`) runs 30-prompt.ps1 first, and Starship replaces global:prompt
+ # while the flags below still say it is wrapped: the registrations would be skipped and
+ # every notice would go silently dead. A prompt that is not our wrapper resets them.
+@@ -381,6 +402,7 @@ if ($Global:DevsetupRepo) {
+     $Global:DevsetupNoticeChecked = $false
+     $Global:DevsetupUndeployedChecked = $false
+     $Global:DevsetupStaleLockChecked = $false
++    $Global:DevsetupInstallChecked = $false
+ 
+     if (-not $Global:DevsetupUpdateHookRegistered) {
+         Register-DevsetupPrecmdHook {
+@@ -393,6 +415,9 @@ if ($Global:DevsetupRepo) {
+             if (-not $Global:DevsetupStaleLockChecked) {
+                 _devsetup-show-stale-lock-notice
+             }
++            if (-not $Global:DevsetupInstallChecked) {
++                _devsetup-show-install-notice
++            }
+         }
+         $Global:DevsetupUpdateHookRegistered = $true
+     }

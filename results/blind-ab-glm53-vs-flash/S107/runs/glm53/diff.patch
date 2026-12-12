@@ -1,0 +1,178 @@
+diff --git a/deploy/k8s/gateway.yaml b/deploy/k8s/gateway.yaml
+index 295f56a..da874fe 100644
+--- a/deploy/k8s/gateway.yaml
++++ b/deploy/k8s/gateway.yaml
+@@ -427,7 +427,11 @@ spec:
+             # Per-file subPath mounts: the registry root needs a bots/ subdir,
+             # which a nested whole-ConfigMap mount can't create inside a
+             # read-only parent mount. subPath lets kubelet create the nested
+-            # paths in the container filesystem. (Add a mount when adding a bot.)
++            # paths in the container filesystem. (Add a mount when adding a bot;
++            # tests/unit/test_gateway_bot_mounts.py fails when one is forgotten
++            # — the #104 bug this file shipped once: the bot YAML was in the
++            # saga-config-bots ConfigMap, but without its mount the registry
++            # never saw it and /v1 answered 404 unknown model.)
+             - name: config
+               mountPath: /etc/saga/config/embeddings.yaml
+               subPath: embeddings.yaml
+@@ -444,6 +448,10 @@ spec:
+               mountPath: /etc/saga/config/bots/intern-ai-raadgiver.yaml
+               subPath: intern-ai-raadgiver.yaml
+               readOnly: true
++            - name: config-bots
++              mountPath: /etc/saga/config/bots/raw-gemma-4-26b.yaml
++              subPath: raw-gemma-4-26b.yaml
++              readOnly: true
+             - name: hf-cache
+               mountPath: /cache/hf
+             # Projected API credentials (token, CA, namespace) at the standard
+diff --git a/deploy/k8s/kustomization.yaml b/deploy/k8s/kustomization.yaml
+index 5ff4215..bd57f8a 100644
+--- a/deploy/k8s/kustomization.yaml
++++ b/deploy/k8s/kustomization.yaml
+@@ -82,7 +82,11 @@ configMapGenerator:
+     files:
+       - config/embeddings.yaml
+       - config/collections.yaml
+-  # Bot definitions — mounted as the bots/ subdir of the config registry root.
++  # Bot definitions — mounted as the bots/ subdir of the config registry root
++  # via per-file subPath mounts in the gateway (a whole-ConfigMap mount cannot
++  # create the subdir under the read-only parent).
++  # tests/unit/test_gateway_bot_mounts.py fails when a file lands here without
++  # its matching gateway volumeMount (the #104 raw-gemma-4-26b 404).
+   - name: saga-config-bots
+     files:
+       - config/bots/ai-regelvejleder.yaml
+diff --git a/tests/unit/test_gateway_bot_mounts.py b/tests/unit/test_gateway_bot_mounts.py
+new file mode 100644
+index 0000000..2c46c16
+--- /dev/null
++++ b/tests/unit/test_gateway_bot_mounts.py
+@@ -0,0 +1,127 @@
++"""Every bot generated into the ``saga-config-bots`` ConfigMap must be
++subPath-mounted into the gateway pod.
++
++The gateway's config registry root (SAGA_CONFIG_DIR) is assembled from PER-FILE
++subPath mounts: Kubernetes cannot mount a whole ConfigMap as a ``bots/``
++subdirectory of the read-only parent mount, so each bot file needs its own
++volumeMount (see the comment above the mounts in deploy/k8s/gateway.yaml). A
++bot that is only added to the configMapGenerator is therefore IN the ConfigMap
++but INVISIBLE to the registry — /v1 answers ``404 unknown model`` for it. That
++is exactly what production served for ``raw-gemma-4-26b`` after #104 added the
++bot file without its mount.
++
++These tests pin the contract from both sides (the gateway is the only
++component that resolves bot ids on /v1; the seed and refresh jobs mount just
++the bots whose collections they ingest):
++
++* every ``saga-config-bots`` key is mounted at ``<SAGA_CONFIG_DIR>/bots/<key>``
++  in the gateway container, and
++* no gateway mount names a key the ConfigMap does not generate (kubelet then
++  fails the pod at startup), and
++* every deployed raw bot's ``upstream.api_key_env`` is declared in the gateway
++  container env — the gateway refuses to boot when one is missing
++  (``app._validate_startup``), so a raw bot with an unwired key takes the
++  whole deployment down.
++"""
++
++from __future__ import annotations
++
++from pathlib import Path
++
++import yaml
++
++from saga.config import ConfigRegistry
++
++K8S = Path(__file__).resolve().parents[2] / "deploy" / "k8s"
++
++
++def _bot_configmap_keys() -> set[str]:
++    """Keys of the ``saga-config-bots`` configMapGenerator.
++
++    Bare ``dir/file.yaml`` entries key the ConfigMap data by the file's
++    basename; ``key=file.yaml`` entries name the key before the ``=``.
++    """
++    kus = yaml.safe_load((K8S / "kustomization.yaml").read_text())
++    for gen in kus.get("configMapGenerator", []):
++        if gen.get("name") == "saga-config-bots":
++            keys: set[str] = set()
++            for entry in gen.get("files", []):
++                head, sep, _tail = str(entry).partition("=")
++                keys.add(head if sep else Path(head).name)
++            return keys
++    raise AssertionError("saga-config-bots generator missing from kustomization.yaml")
++
++
++def _gateway_container() -> dict:
++    doc = next(
++        d
++        for d in yaml.safe_load_all((K8S / "gateway.yaml").read_text())
++        if d and d.get("kind") == "Deployment"
++    )
++    containers = doc["spec"]["template"]["spec"]["containers"]
++    return next(c for c in containers if c["name"] == "gateway")
++
++
++def _config_dir() -> str:
++    for env in _gateway_container().get("env", []):
++        if env["name"] == "SAGA_CONFIG_DIR":
++            return env["value"].rstrip("/")
++    raise AssertionError("gateway declares no SAGA_CONFIG_DIR")
++
++
++def _gateway_bot_mounts() -> dict[str, str]:
++    """{subPath: mountPath} of the gateway's config-bots volumeMounts."""
++    return {
++        vm["subPath"]: vm["mountPath"]
++        for vm in _gateway_container().get("volumeMounts", [])
++        if vm.get("name") == "config-bots"
++    }
++
++
++def test_every_configmap_bot_is_mounted_into_the_gateway() -> None:
++    keys = _bot_configmap_keys()
++    assert keys, "no bot files generated into saga-config-bots"
++
++    mounts = _gateway_bot_mounts()
++
++    missing = keys - set(mounts)
++    assert not missing, (
++        f"bot file(s) {sorted(missing)} are in the saga-config-bots ConfigMap "
++        "but have no config-bots subPath mount in the gateway Deployment: the "
++        f"registry under {_config_dir()}/bots never sees them, so /v1 answers "
++        "`404 unknown model` for those bots — the exact #104 raw-gemma-4-26b "
++        "bug. Add the volumeMount (see the 'Add a mount when adding a bot' "
++        "comment in deploy/k8s/gateway.yaml)."
++    )
++
++    stale = set(mounts) - keys
++    assert not stale, (
++        f"the gateway subPath-mounts bot file(s) {sorted(stale)} that "
++        "saga-config-bots no longer generates: kubelet fails the pod at "
++        "startup on a ConfigMap key that is not there."
++    )
++
++    bots_dir = f"{_config_dir()}/bots"
++    for key, mount_path in sorted(mounts.items()):
++        assert mount_path == f"{bots_dir}/{key}", (
++            f"bot '{key}' is mounted at {mount_path}, expected "
++            f"{bots_dir}/{key} — outside the registry's bots/ dir the "
++            "loaded registry cannot see it."
++        )
++
++
++def test_raw_bots_upstream_keys_are_declared_in_the_gateway_env() -> None:
++    bots_dir = K8S / "config"
++    raw = [b for b in ConfigRegistry.load(bots_dir).bots() if b.pipeline == "raw"]
++
++    declared = {env["name"] for env in _gateway_container().get("env", [])}
++    for bot in raw:
++        # bot.upstream is not None by BotConfig's pipeline validation.
++        assert bot.upstream is not None
++        assert bot.upstream.api_key_env in declared, (
++            f"raw bot '{bot.id}' reads its key from env "
++            f"{bot.upstream.api_key_env}, which the gateway Deployment does "
++            "not declare: the gateway refuses to start (_validate_startup), "
++            "so this takes the whole deployment down. Wire the env var "
++            "(see the raw-bots SAGA_OPENROUTER_API_KEY block in gateway.yaml)."
++        )

@@ -1,0 +1,244 @@
+diff --git a/CHEATSHEET.md b/CHEATSHEET.md
+index f765a2c..00af3c4 100644
+--- a/CHEATSHEET.md
++++ b/CHEATSHEET.md
+@@ -8,7 +8,8 @@ own sheet: [windows11/CHEATSHEET.md](windows11/CHEATSHEET.md).
+ 
+ | Command | Does |
+ | --- | --- |
+-| `profile-update` (`update-profile`) | deploy `main` of the flake (`nix run …#deploy`), reload the shell |
++| `profile-update` (`update-profile`) | deploy `main` of the flake (`nix run …#deploy`), list the version changes, reload the shell |
++| `profile-update log` | every deploy's version changes, dependencies included |
+ | `update-agents` (`agents-update`) | update Claude Code, Codex, OpenCode, Pi and the Pi packages |
+ | `sandbox`, `sb` | run, inspect and open up the agent sandbox; `sandbox` alone prints the usage |
+ | `sb status [-C <dir>]` · `sb doctor` · `sb net` | the plan from a directory · boundary, harness startup, profiles · requested, installed, live |
+diff --git a/USAGE.md b/USAGE.md
+index e067a97..83ea37f 100644
+--- a/USAGE.md
++++ b/USAGE.md
+@@ -95,6 +95,10 @@ whose version changed are listed, and the shell reloads when that is safe (a she
+ background jobs gets the `exec zsh` instruction instead). `DEVSETUP_FLAKE` in
+ `~/.zshrc.local` names another flake, a fork or a local path.
+ 
++Every deploy also appends an entry to `~/.local/state/devsetup/profile-update.log`: the
++time, the host, the revision of `main`, and every version change, the dependencies the
++screen only counts included. `profile-update log` shows it, newest at the bottom.
++
+ A new shell checks at most once a day, in the background: it evaluates this host's
+ generation on `main` (`nix eval`, nothing is built) and compares the store path with the
+ deployed generation. A commit that changes nothing on this machine, a Windows script or
+diff --git a/common/zsh/profile-update.zsh b/common/zsh/profile-update.zsh
+index 70b6ea4..ca05049 100644
+--- a/common/zsh/profile-update.zsh
++++ b/common/zsh/profile-update.zsh
+@@ -13,6 +13,9 @@
+ # and stays silent. Offline, the evaluation fails quietly and is retried by the next
+ # shell.
+ #
++# Every deploy appends what it changed to ${XDG_STATE_HOME:-~/.local/state}/devsetup/
++# profile-update.log, dependencies by name and version too; `profile-update log` shows it.
++#
+ # State in ${XDG_CACHE_HOME:-~/.cache}/devsetup/update-check: at, flake (the one
+ # checked), remote (the store path its main evaluates to). The host's name is the
+ # generation's own (~/.config/devsetup/host).
+@@ -22,6 +25,7 @@ zmodload -F zsh/datetime p:EPOCHSECONDS b:strftime 2>/dev/null
+ _zsh_devsetup_state_dir="${XDG_CACHE_HOME:-$HOME/.cache}/devsetup"
+ _zsh_devsetup_check_file="$_zsh_devsetup_state_dir/update-check"
+ _zsh_devsetup_check_lock="$_zsh_devsetup_state_dir/update-check.lock"
++_zsh_profile_update_log="${XDG_STATE_HOME:-$HOME/.local/state}/devsetup/profile-update.log"
+ _zsh_profile_update_frequency_seconds=86400
+ # The flake profile-update deploys and the check evaluates. Read when used, not when this
+ # file loads: ~/.zshrc.local, which may name another (a fork or a local path), loads later.
+@@ -94,10 +98,15 @@ _zsh_profile_target() {
+ # update-agents, with its own pace. A feature branch is deployed from its clone with
+ # <target>/deploy.sh instead, and the next profile-update returns the machine to main.
+ profile-update() {
+-  local before flake
++  local before after flake
+ 
++  if [[ "$*" == log ]]; then
++    _zsh_profile_update_show_log
++    return
++  fi
+   if [[ $# -gt 0 ]]; then
+-    print -u2 'usage: profile-update    # deploy main of the devsetup flake'
++    print -u2 'usage: profile-update        # deploy main of the devsetup flake'
++    print -u2 '       profile-update log    # what each deploy changed'
+     return 2
+   fi
+ 
+@@ -119,7 +128,10 @@ profile-update() {
+   _zsh_devsetup_write_kv "$_zsh_devsetup_check_file" \
+     at "$(_zsh_devsetup_now)" flake "$flake" remote "$(_zsh_devsetup_generation)"
+ 
+-  _zsh_profile_package_changes "$before" "$(readlink -f ~/.nix-profile 2>/dev/null)"
++  after="$(readlink -f ~/.nix-profile 2>/dev/null)"
++  _zsh_profile_version_changes "$before" "$after"
++  _zsh_profile_package_changes "$before" "$after"
++  _zsh_profile_update_log_entry "$flake" "$before" "$after"
+ 
+   # Reload in place instead of asking for it: exec replaces this shell and never
+   # returns. Only an interactive shell with NO jobs may do that — a script must get
+@@ -140,17 +152,19 @@ profile-update() {
+ # Same command under both word orders — muscle memory differs between machines.
+ alias update-profile='profile-update'
+ 
+-# The packages whose version a switch changed: the profile's own packages by name, and
+-# how many of their dependencies moved. A rebuild at the same version is not listed.
+-_zsh_profile_package_changes() {
+-  local before="$1" after="$2" line name top
+-  local -a own listed
+-  local deps=0
++# The packages whose version a switch changed, into two arrays of "name: old → new"
++# lines: _zsh_profile_changed_own, the profile's own packages by name, and
++# _zsh_profile_changed_deps, their dependencies. A rebuild at the same version is in
++# neither.
++typeset -ga _zsh_profile_changed_own _zsh_profile_changed_deps
++_zsh_profile_version_changes() {
++  local before="$1" after="$2" line name top generation
++  local -a own
++  _zsh_profile_changed_own=() _zsh_profile_changed_deps=()
+   [[ -n "$before" && -n "$after" && "$before" != "$after" ]] || return 0
+   (( $+commands[nix] && $+commands[nix-store] )) || return 0
+   # Both generations' own packages, so a package the switch removed is listed, not
+   # counted as a dependency.
+-  local generation
+   for generation in "$before" "$after"; do
+     top="$(nix-store -q --references "$generation" 2>/dev/null | grep -m1 -- '-home-manager-path$')"
+     [[ -n "$top" ]] || continue
+@@ -161,15 +175,62 @@ _zsh_profile_package_changes() {
+     [[ "$line" == *→* ]] || continue
+     name="${line%%:*}"
+     line="${line%, *B}"
+-    if (( ${own[(Ie)$name]} )); then listed+=(" • $line"); else deps=$(( deps + 1 )); fi
++    if (( ${own[(Ie)$name]} )); then
++      _zsh_profile_changed_own+=("$line")
++    else
++      _zsh_profile_changed_deps+=("$line")
++    fi
+   done < <(nix store diff-closures "$before" "$after" 2>/dev/null | sed -e $'s/\e\\[[0-9;]*m//g')
+-  if (( ${#listed} + deps == 0 )); then return 0; fi
++  return 0
++}
++
++# The report after a switch: the own packages by name and version, the dependencies
++# counted. Reads what _zsh_profile_version_changes found.
++_zsh_profile_package_changes() {
++  (( ${#_zsh_profile_changed_own} + ${#_zsh_profile_changed_deps} )) || return 0
+   print -r -- "Package versions:"
+-  if (( ${#listed} )); then print -rl -- "${listed[@]}"; fi
+-  if (( deps )); then print -r -- " • and $deps of their dependencies"; fi
++  local line
++  for line in "${_zsh_profile_changed_own[@]}"; do print -r -- " • $line"; done
++  if (( ${#_zsh_profile_changed_deps} )); then
++    print -r -- " • and ${#_zsh_profile_changed_deps} of their dependencies (profile-update log)"
++  fi
+   return 0
+ }
+ 
++# One entry per deploy: when, which host, which revision of main, and every version
++# change, the dependencies included.
++_zsh_profile_update_log_entry() {
++  local flake="$1" before="$2" after="$3" host rev line
++  host="$(<"${XDG_CONFIG_HOME:-$HOME/.config}/devsetup/host")" 2>/dev/null || host="?"
++  # The revision the deploy fetched; `nix run --refresh` just put it in the cache.
++  rev="$(nix flake metadata --json "$flake" 2>/dev/null)"
++  [[ "$rev" == *'"revision":"'* ]] && rev="${${rev#*\"revision\":\"}[1,7]}" || rev="?"
++  command mkdir -p "${_zsh_profile_update_log:h}" || return 0
++  {
++    print -r -- "$(strftime '%Y-%m-%d %H:%M' "$(_zsh_devsetup_now)")  $host  main $rev"
++    if [[ "$before" == "$after" ]]; then
++      print -r -- "  already deployed"
++    elif (( ${#_zsh_profile_changed_own} + ${#_zsh_profile_changed_deps} == 0 )); then
++      print -r -- "  no package version changed"
++    fi
++    for line in "${_zsh_profile_changed_own[@]}"; do print -r -- "  $line"; done
++    for line in "${_zsh_profile_changed_deps[@]}"; do print -r -- "  dependency $line"; done
++  } >> "$_zsh_profile_update_log"
++}
++
++_zsh_profile_update_show_log() {
++  if [[ ! -s "$_zsh_profile_update_log" ]]; then
++    print -r -- "No deploys logged yet ($_zsh_profile_update_log)."
++    return 0
++  fi
++  # In a terminal, paged and opened at the end, the newest deploy.
++  if [[ -t 1 ]]; then
++    command less -R +G -- "$_zsh_profile_update_log"
++  else
++    command cat -- "$_zsh_profile_update_log"
++  fi
++}
++
+ # mkdir is an atomic, portable lock: several new terminal tabs should perform one
+ # evaluation, not one each. Recover a lock left by an interrupted shell.
+ _zsh_profile_update_lock() {
+diff --git a/nix/README.md b/nix/README.md
+index 8656a7c..8642723 100644
+--- a/nix/README.md
++++ b/nix/README.md
+@@ -313,7 +313,8 @@ those name. The lock moves forward every day:
+    module), push, and it merges when green.
+ 4. Each machine's shell then notices the undeployed change, and `profile-update` pulls
+    `main` and switches. After the switch it lists the profile's packages whose version
+-   changed, `fzf: 0.74.4 → 0.75.0`, and counts the dependencies that moved with them.
++   changed, `fzf: 0.74.4 → 0.75.0`, and counts the dependencies that moved with them;
++   `profile-update log` has them all, by name and version.
+ 
+ The pins outside the lock move too, hourly at :30 with `.github/workflows/update-pins.yml`: `nix-update` takes each local package to its latest release, version and hash
+ together, and Pi's extension pin follows npm's latest. A change goes to one PR, which
+diff --git a/scripts/test-profile-update.zsh b/scripts/test-profile-update.zsh
+index e70e983..835ce8c 100644
+--- a/scripts/test-profile-update.zsh
++++ b/scripts/test-profile-update.zsh
+@@ -145,6 +145,7 @@ unset _zsh_profile_update_started
+ # profile-update takes no arguments, runs the flake's deploy app for this target, and the
+ # deployed generation is then what main evaluates to: no notice.
+ profile-update --force >/dev/null 2>&1 && fail "arguments accepted"
++[[ "$(profile-update log)" == "No deploys logged yet"* ]] || fail "log before any deploy"
+ : > "$TEST_ROOT/nix.log"
+ touch "$TEST_ROOT/deploy-fails"
+ profile-update >/dev/null 2>&1 && fail "a failed deploy reported success"
+@@ -156,6 +157,10 @@ grep -Fxq "sandbox doctor" "$TEST_ROOT/nix.log" || fail "sandbox doctor not run
+ [[ "$out" == *"Profile updated. Run 'exec zsh'"* ]] || fail "reload instruction: $out"
+ grep -Fxq "remote=$TEST_ROOT/gen-new" "$XDG_CACHE_HOME/devsetup/update-check" || fail "check not reset to the deployed generation"
+ [[ -z "$(_zsh_profile_update_notify)" ]] || fail "notice right after profile-update"
++# Each deploy appends an entry, and `profile-update log` shows the log.
++log="$XDG_STATE_HOME/devsetup/profile-update.log"
++[[ "$(head -1 "$log")" == <->-<->-<->" "<->:<->"  wsl  main ?" ]] || fail "log entry header: $(cat "$log")"
++[[ "$(profile-update log)" == "$(cat "$log")" ]] || fail "profile-update log does not show the log"
+ 
+ # This shell started on the old generation: the drift warning says so; a new shell, the
+ # `exec zsh` it asks for, takes the new one as its own.
+@@ -181,15 +186,28 @@ cat > "$stubs/nix" <<'EOF'
+ printf 'fzf: 0.74.4 \xe2\x86\x92 0.75.0, \e[31;1m12.0 KiB\e[0m\nglibc: 2.44 \xe2\x86\x92 2.45, 1.2 MiB\nncurses: 4.0 KiB\nripgrep: 15.1.0 \xe2\x86\x92 \xe2\x88\x85, -3.1 MiB\n'
+ EOF
+ chmod +x "$stubs/nix" "$stubs/nix-store"
+-report="$(PATH="$stubs:$PATH" _zsh_profile_package_changes /nix/store/old-env /nix/store/new-env)"
++report="$(PATH="$stubs:$PATH" _zsh_profile_version_changes /nix/store/old-env /nix/store/new-env
++           _zsh_profile_package_changes)"
+ [[ "$report" == *"• fzf: 0.74.4 → 0.75.0"* ]] || fail "own package not listed: $report"
+ [[ "$report" != *KiB* ]] || fail "size left in the report: $report"
+-[[ "$report" == *"and 1 of their dependencies"* ]] || fail "dependency count: $report"
++[[ "$report" == *"and 1 of their dependencies (profile-update log)"* ]] || fail "dependency count: $report"
+ [[ "$report" != *ncurses* ]] || fail "size-only change listed: $report"
+ [[ "$report" == *"• ripgrep: 15.1.0 → ∅"* ]] || fail "a removed package is not listed: $report"
+-[[ -z "$(PATH="$stubs:$PATH" _zsh_profile_package_changes /nix/store/new-env /nix/store/new-env)" ]] \
++[[ -z "$(PATH="$stubs:$PATH" _zsh_profile_version_changes /nix/store/new-env /nix/store/new-env
++         _zsh_profile_package_changes)" ]] \
+   || fail "report for an unchanged generation"
+ 
++# The log entry names every version change, the dependencies too; the screen counts them.
++: > "$log"
++PATH="$stubs:$PATH" _zsh_profile_version_changes /nix/store/old-env /nix/store/new-env
++_zsh_profile_update_log_entry "$flake" /nix/store/old-env /nix/store/new-env
++grep -Fxq "  fzf: 0.74.4 → 0.75.0" "$log" || fail "own package not logged: $(cat "$log")"
++grep -Fxq "  dependency glibc: 2.44 → 2.45" "$log" || fail "dependency not logged: $(cat "$log")"
++grep -q "ncurses\|KiB" "$log" && fail "size-only change or size logged: $(cat "$log")"
++PATH="$stubs:$PATH" _zsh_profile_version_changes /nix/store/new-env /nix/store/new-env
++_zsh_profile_update_log_entry "$flake" /nix/store/a /nix/store/b
++[[ "$(tail -1 "$log")" == "  no package version changed" ]] || fail "unchanged deploy not logged: $(cat "$log")"
++
+ # Without a Nix state directory in XDG_STATE_HOME, the profile is the global per-user
+ # one, as home-manager itself chooses.
+ ( XDG_STATE_HOME="$TEST_ROOT/no-state" NIX_STATE_DIR="$TEST_ROOT/nix-var" USER=tester load

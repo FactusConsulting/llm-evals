@@ -1,0 +1,518 @@
+diff --git a/clusters/homek8s/github-actions-runners-arc.yaml b/clusters/homek8s/github-actions-runners-arc.yaml
+index 15e7577d..88fcff3f 100644
+--- a/clusters/homek8s/github-actions-runners-arc.yaml
++++ b/clusters/homek8s/github-actions-runners-arc.yaml
+@@ -19,6 +19,10 @@ spec:
+     kind: HelmRelease
+     name: arc-runner-dependabot
+     namespace: arc-runners
++  - apiVersion: helm.toolkit.fluxcd.io/v2
++    kind: HelmRelease
++    name: arc-runner-eval
++    namespace: arc-runners
+   - apiVersion: helm.toolkit.fluxcd.io/v2
+     kind: HelmRelease
+     name: arc-runner-nix
+diff --git a/docs/arc-runners.md b/docs/arc-runners.md
+new file mode 100644
+index 00000000..1d7e9fa2
+--- /dev/null
++++ b/docs/arc-runners.md
+@@ -0,0 +1,211 @@
++# Self-hosted ARC runners — inventory, overlaps, and consolidation
++
++Snapshot of runner state as of 2026-12-12, answering "we have a bunch of
++different runners — can we cut that down?". Written from a static census of
++the consumer repos (devsetup, hotlaps, hotlaps-androidapp, llmprobe, saga,
++token-usage — the read-only snapshots behind this analysis) plus this repo's
++own workflows and git history. Consumers outside that census cannot be
++verified from here; every verdict that depends on live GitHub state says so.
++
++**Short answer:** the *scale set* count (10) is mostly irreducible — GitHub
++label/credential mechanics, the security segmentation from review #689, and
++deliberate capacity pools each force a split. What *is* reducible: the
++copy-pasted pod templates behind them. They collapse into 5 real pod
++families, and the one byte-identical pair among them — `arc-runner` and
++`arc-runner-eval`, #1312 having created the second as a copy of the first —
++now shares a single values file (base + override), the same pattern
++`ai-ops-runners` already uses. Two scale sets are retirement
++candidates pending a live-GitHub check (`arc-runner-public-docker`,
++org `dependabot`). Everything else keeps its own set for a documented reason.
++
++---
++
++## 1. Inventory — 10 scale sets, 2 namespaces, 2 GitHub Apps
++
++Controller: `actions-runner-controller` (chart `gha-runner-scale-set-controller`
++0.15.1, ns `arc-system`). Every scale set pins chart `gha-runner-scale-set`
++0.15.1 — the controller deletes AutoscalingRunnerSets whose chart version
++label differs from its own, so controller and sets must bump together (see
++the `actions-runner-controller` group in `renovate.json`).
++
++| Scale set (runner label) | Namespace | GitHub target | Runner group | Runner image | DinD | Network profile | Pool (min/max) | Placement |
++|---|---|---|---|---|---|---|---|---|
++| `arc-runner` | arc-runners | factusconsulting (org) | Default | actions-runner 2.338.2* | yes | internal | 3 / 8 | worker5 preferred + ci toleration |
++| `arc-runner-eval` | arc-runners | factusconsulting (org) | Default | inherits `arc-runner` | yes | internal | 0 / 2 | inherits `arc-runner` |
++| `arc-runner-hotlaps` | arc-runners | factusconsulting/hotlaps | Default | actions-runner 2.337.0 | yes | restricted (+SonarQube, +DT exceptions) | 0 / 3 | worker5 preferred + ci toleration |
++| `arc-runner-android` | arc-runners | factusconsulting/hotlaps-androidapp | Default | hotlaps-android-runner 1.2.4 (digest, private) | yes | restricted | 0 / 2 | worker5 preferred + self anti-affinity |
++| `arc-runner-nix` | arc-runners | factusconsulting (org) | Default | actions-runner 2.338.2 + nixos/nix 2.35.4 init | no — hands builds to `nix-builder` over ssh-ng | internal (needs nix-builder svc) | 0 / 2 | worker5 preferred + ci toleration |
++| `arc-runner-public` | arc-runners | factusconsulting (org) | `public-repos` (selected public repos) | actions-runner 2.338.2 | **no — deliberate**, fork-PR node-escape risk | restricted | 0 / 8 | worker5 preferred + ci toleration |
++| `arc-runner-public-docker` | arc-runners | factusconsulting (org) | `public-repos-docker` (selected public repos) | actions-runner 2.338.2 | yes (residual risk documented in values) | restricted | 0 / 2 | worker5 preferred + ci toleration |
++| `dependabot` | arc-runners | factusconsulting (org) | Default | actions-runner 2.337.0 | yes | restricted | 0 / 5 | shared workers only — **no** ci toleration (by design, #1318) |
++| `ai-ops-dk-runner` | ai-ops-ci | ai-ops-dk (own App, kv `ai-ops-dk/github/actions-runner-app`) | Default | actions-runner 2.338.2 | yes | restricted (`ai-ops.dk` label) | 0 / 6 | **hard** `workload: ci` nodeSelector |
++| `dependabot` | ai-ops-ci | ai-ops-dk (own App) | Default | inherits `ai-ops-dk-runner` | yes | restricted | 0 / 2 | inherits |
++
++\* unified to 2.338.2 in the same change that shared the template (see §4);
++`arc-runner-hotlaps` and the org `dependabot` set still wait on Renovate's
++pending 2.337.0 → 2.338.2 bump — the CVE map is already reviewed against
++2.338.2 (`.trivy-cve-map.yaml`).
++
++Each scale set costs one listener pod (~25m / 64Mi requests) when idle;
++only `arc-runner` keeps warm runners (`minRunners: 3`). Retiring scale sets
++saves little runtime — the win is maintenance and audit surface: 8 values
++files to keep in behavioural sync, 10 charts to bump in lockstep, and two
++more privileged DinD pools than needed.
++
++## 2. Who actually uses what (census of the snapshot repos)
++
++`runs-on:` labels, counted per job (matrix entries counted where the matrix
++expands):
++
++| Repo | Labels used | Jobs (workflow) |
++|---|---|---|
++| flux-home itself | `arc-runner` | 14 jobs across 11 workflows (validate, image-update, CVE scans, SonarQube, helm-diff, keycloak builds, ray build) |
++| saga | `arc-runner` ×16, `arc-runner-eval` ×1 | ci (lint/unit-tests/package-smoke/config-and-manifests), build-images (4), promote-images (2), integration (2), e2e, sonarqube, eval-gate preflight + nightly-canary; **eval-gate job → arc-runner-eval** |
++| devsetup | `arc-runner` ×6, `arc-runner-nix` ×1 | validate (checks/tests/nix/validate), scheduled-update (validate/merge); nix build → `arc-runner-nix` |
++| hotlaps | `arc-runner-hotlaps` ×30 | every workflow: ci (incl. build-dotnet/go/rust, ui-tests), deploy-pr-to-dev, release-component (5), sonarqube (4), warm-caches (3), renovate, integration-smoke, verify-deployed-ui, release-chart, build-rust-builder |
++| hotlaps-androidapp | `arc-runner` ×4, `arc-runner-android` ×1 | release, scan-runner-image, devcontainer-ci, build-runner-image → org runner; android-ci build → android runner |
++| llmprobe (public) | `arc-runner-public` ×4, `windows-latest` | release (build-linux ×2 matrix, homebrew, release); chocolatey stays GitHub-hosted |
++| token-usage (public) | `arc-runner-public` ×5, `windows-2025` | release (build-tarball, publish-homebrew), test (chart, nix, shim); publish-chocolatey stays GitHub-hosted |
++
++**Labels with zero observed users among the snapshot repos:**
++
++- `arc-runner-public-docker` — no workflow in any snapshotted repo requests
++  it. The `public-values.yaml` comment names whisper-dictate, inferstat,
++  certwatch and ansible-role-rke2 as public-repo CI too (those repos are not
++  in the snapshot), but attributes them to `arc-runner-public`, not the
++  docker set. → §5 candidate 1.
++- `dependabot` (factusconsulting) — Dependabot-on-self-hosted jobs only
++  match this label via per-repo `dependabot.yml` + the org setting; **no
++  `dependabot.yml` exists in any snapshotted repo**, so the set has nothing
++  to run. → §5 candidate 2. (The ai-ops-dk dependabot set is equally
++  unwired today but is documented as staged for the organisation setting —
++  see `docs/ai-ops-dk-onboarding.md`.)
++- `ai-ops-dk-runner` — used by the ai-ops-dk org's own repos
++  (ai-compliance-dk / Regelkompas; Rust API builds inside DinD), not in the
++  snapshot. Verify against that org before acting.
++
++Windows jobs (`llmprobe`, `token-usage` chocolatey) run GitHub-hosted. There
++is no Windows node pool anywhere; that is a *simplification by omission* —
++adding one would add a runner type, not remove one.
++
++## 3. Why there are ten — the split axes
++
++Most of the count is not duplication; each set differs on at least one of
++three axes that cannot be collapsed by YAML:
++
++1. **Identity / credential.** Where a set registers (org vs repo), and with
++   which GitHub App. arc-runner-hotlaps and arc-runner-android are
++   repo-scoped; ai-ops-dk carries its own org + App by explicit mandate ("no
++   Factus runner App credential is reused" — onboarding doc); Dependabot on
++   self-hosted runners matches the literal label `dependabot`, so any org
++   that wants the feature needs a set named exactly that.
++2. **Security.** Review #689 (org-wide privileged DinD runners without
++   segmentation) produced the current shape: `arc-runner-public` must stay
++   DinD-free (privileged sidecar next to untrusted fork code is a node
++   escape); `restricted` pods get DNS + world only with explicit egressDeny
++   on host/LAN/API, punched with exactly SonarQube (hotlaps set) and
++   Dependency-Track (all restricted sets); `internal` stays open for jobs
++   that need in-cluster services (saga integration, eval's saga-db and
++   ai-infer1/3, nix's builder svc).
++3. **Capacity / scheduling.** Per-pool caps are the blast-radius control:
++   hotlaps ≥3 rusty build jobs would starve the org pool (max 3 with its own
++   OOM-budgeted DinD limits); eval's 1h40m/41%-of-runner-time jobs would hog
++   the shared slots (measured, #1312); android builds need 16Gi pods with
++   required anti-affinity so two never share a worker.
++
++## 4. Pod families — the actual "types"
++
++| Family | Sets | Template kept where |
++|---|---|---|
++| A. Org DinD runner (internal egress) | arc-runner, arc-runner-eval | **shared**: `orglevel-values.yaml` (base) + `eval-values.yaml` (override), since the 2026-12 consolidation below |
++| B. Restricted DinD runner | arc-runner-hotlaps, dependabot (org), arc-runner-public-docker, ai-ops-dk-runner + its dependabot | per-set copies with per-set resources; the ai-ops pair shares via its own base + override |
++| C. Unprivileged runner, no DinD | arc-runner-public | `public-values.yaml` |
++| D. Android runner (custom SDK image, private GHCR + pull secret) | arc-runner-android | `android-values.yaml` |
++| E. Nix eval runner (no DinD, ssh-ng to nix-builder) | arc-runner-nix | `nix-values.yaml` |
++
++Families A–E cannot merge into each other. Helm values merge semantics
++(maps merge, **lists replace wholesale**) is also why only byte-identical
++sets can share a template: a "common dind base" that hotlaps or dependabot
++inherits would drag `arc-runner`'s resource limits, worker5 preference and
++tolerations along as indivisible list fields.
++
++## 5. Consolidation verdicts
++
++### Applied in the 2026-12 consolidation PR
++
++1. **`arc-runner-eval` now inherits `arc-runner`'s template** via the
++   base+override valuesFrom pattern (same as ai-ops-dk's dependabot set).
++   One whole copy of the ~130-line DinD pod spec disappears; Renovate from
++   now on bumps the shared base once for both. **Verified by helm-render
++   diff against chart 0.15.1: the eval set's rendered manifest is
++   byte-identical to before** (not even the `actions.github.com/values-hash`
++   label moved), and the only delta for `arc-runner` itself is the
++   runner image 2.337.0 → 2.338.2 — the reviewed tag its 2.337.0-only CVE
++   findings are already pinned to be fixed by (`.trivy-cve-map.yaml`), and
++   the tag six other scale sets already ran. When editing values, remember:
++   override order = last value wins, lists replace — see the header comment
++   of `eval-values.yaml`.
++2. **Health-check parity for `arc-runner-eval`.** The cluster kustomization
++   health-checked 7 of 8 sets; eval was forgotten in #1312. It now gates the
++   Flux Kustomization like its siblings.
++3. **Runner image drift halved** (see §1 footnote). After Renovate's pending
++   bump for `arc-runner-hotlaps` + `dependabot`, every non-android set will
++   run the same runner tag — which is also the tag the weekly
++   `cve-scan-arc-scheduled` gate has fresh accept-lists for.
++
++### Rejected — merging these would cost more than it saves
++
++| Merge | Why not |
++|---|---|
++| eval → org pool | Undoes #1312: measured 41% slot-hogging by 1h40m judge-bound jobs. The set split was the fix. |
++| hotlaps → org | Different security posture (restricted vs internal) and its own OOM-budgeted DinD limits (2026-08-06 incident, worker5 24Gi budget math) — merging overwrites both with the org template. Also 30 workflow edits for nothing. |
++| public (-docker) → org | Fork-PR code must never reach a privileged or `internal` pod. The runner group boundary *is* the security control; only `arc-runner-public` may take public-repo work. |
++| org dependabot → anywhere | The label `dependabot` is dictated by GitHub's Dependabot-on-self-hosted-runners feature. Its shared-worker-only placement is also deliberate (#1318: no worker5 toleration, keeps its spread). |
++| android → org | Custom SDK image (16Gi pods, anti-affinity) is the entire point. |
++| nix → org | Different executor model: no DinD, nix client from an init container, builds over ssh-ng to the nix-builder StatefulSet. |
++| ai-ops-* → factusconsulting sets | Cross-org isolation is mandated (own App, own namespace, own network policies). Not a consolidation question. |
++
++### Open candidates — need a live GitHub check before acting
++
++**Candidate 1: retire `arc-runner-public-docker`.** Zero census users; a
++privileged DinD pool reserved for workflows that may not exist. Check:
++
++1. Org Settings → Actions → Runner groups → `public-repos-docker`: which
++   repos are members, and do any of their workflows (or dependabot configs)
++   say `runs-on: arc-runner-public-docker`?
++2. If unused: remove `runner-scaleset-public-docker.yaml`,
++   `public-docker-values.yaml`, its kustomization `configMapGenerator` entry
++   and the healthCheck in `clusters/homek8s/github-actions-runners-arc.yaml`;
++   delete the GitHub runner group afterwards. Re-adding later is one values
++   file + one HelmRelease, so this is low-regret.
++
++**Candidate 2: retire (or formally wire) the org `dependabot` set.** No
++snapshot repo has a `dependabot.yml`. If the organisation setting
++"Dependabot on GitHub Actions runners" is off (or repos run Dependabot
++GitHub-hosted), the set is pure ballast — one values file, a privileged DinD
++pool and chart-bump churn for nothing. Same removal steps as above (its
++group is org Default, so no runner-group cleanup). If the feature *is*
++active on some repo, keep — min 0 means it sits idle between update waves.
++
++Candidate 3 (smaller): when `arc-runner-hotlaps` and `dependabot` pick up
++Renovate's 2.338.2 bump, the remaining image-tag divergence across the
++factusconsulting sets disappears on its own — nothing to do, but worth
++knowing it is Renovate's to close, not a manual sweep.
++
++## 6. Adding or removing a scale set — checklist
++
++- New set: copy `runner-scaleset-<name>.yaml`, pin chart to the controller's
++  current version (lockstep rule, `renovate.json`), add a
++  `<name>-values.yaml` + `configMapGenerator` entry, add the healthCheck to
++  `clusters/homek8s/github-actions-runners-arc.yaml`, and read §3 first —
++  a new set needs a reason on all three axes that an existing set cannot
++  cover. If it can be byte-identical to an existing one, make it a valuesFrom
++  override pair instead (see §5.1 / `eval-values.yaml`).
++- Removing a set: confirm census-emptiness *live* (§5 candidate template),
++  delete the HelmRelease + values + generator + healthCheck, clean up any
++  CiliumNetworkPolicy selector that pins to its
++  `actions.github.com/scale-set-name` label, delete the GitHub runner group.
++- Keep the `runner-set` pod label, the `arc.factus.dk/network-profile`
++  (or `ai-ops.dk/network-profile`) label and the `app.kubernetes.io/*` labels
++  in sync on every template — the network policies, dashboards
++  (`gha_*` metrics are labelled `scale_set`) and Kyverno all select on them.
+diff --git a/infrastructure/github-actions-runners-arc/eval-values.yaml b/infrastructure/github-actions-runners-arc/eval-values.yaml
+index cd624494..d00a4ab5 100644
+--- a/infrastructure/github-actions-runners-arc/eval-values.yaml
++++ b/infrastructure/github-actions-runners-arc/eval-values.yaml
+@@ -1,183 +1,36 @@
+-# GitHub configuration
+-githubConfigUrl: "https://github.com/factusconsulting"
+-githubConfigSecret: github-config
+-
+-# Keep offline Helm rendering deterministic. The chart otherwise uses lookup()
+-# to discover the controller Deployment, which returns nothing in CI.
+-controllerServiceAccount:
+-  namespace: arc-system
+-  name: actions-runner-controller-gha-rs-controller
+-
+-# Runner configuration
++# Overrides layered on orglevel-values.yaml for the arc-runner-eval scale set.
++# runner-scaleset-eval.yaml lists the org-level values ConfigMap first and
++# this ConfigMap second, so the two merge like consecutive `helm -f` files
++# (the ai-ops-dk-runner / ai-ops-dk-dependabot pattern): scalars and map keys
++# below override the base, everything else — the entire DinD pod template and
++# its limits, the runner image, the listenerTemplate, the worker5 preference
++# and toleration, and the `arc.factus.dk/network-profile: internal` label —
++# is inherited. Lists replace wholesale in that merge, so never set
++# template.spec.containers, initContainers or volumes here: change
++# orglevel-values.yaml instead (both scale sets change together).
++#
++# Long-running eval jobs, split off arc-runner (2026-11-03, #1312), previously
++# a copy of the arc-runner values. saga's eval-gate runs ~1h40m per job
++# (34 runs, 41% of all arc-runner runner time over 31 Oct–3 Nov) while using
++# almost no CPU or memory — it waits on the LLM judge on ai-infer1 (measured
++# peak: dind 292Mi, runner 154Mi, ~0 CPU). Each run held one of arc-runner's
++# 8 slots for its whole duration; the split keeps them off that pool. The
++# inherited pod spec is deliberate: the job runs in a `container:` and needs
++# saga-db, ai-infer1 and ai-infer3, so it keeps the org set's `internal`
++# network profile and DinD. Limits are arc-runner's (2 x (dind 4Gi +
++# runner 4Gi) = 16Gi), far above the measured use, so they bound a runaway
++# job rather than constrain a normal one.
+ #
+-# Long-running eval jobs, split off arc-runner (2026-11-03). saga's eval-gate
+-# runs ~1h40m per job (34 runs, 41% of all arc-runner runner time over
+-# 31 Oct–3 Nov) while using almost no CPU or memory — it waits on the LLM
+-# judge on ai-infer1 (measured peak: dind 292Mi, runner 154Mi, ~0 CPU). Each
+-# run held one of arc-runner's 8 slots for its whole duration. Same image,
+-# dind sidecar and `internal` network profile as arc-runner (the job runs in
+-# a `container:` and needs saga-db, ai-infer1 and ai-infer3); only placement
+-# and size differ.
++# Scale to zero: a ~30s pod start is noise next to a 1h40m job. Two lets a
++# PR eval and a main eval overlap without queueing; more would only queue
++# more judge calls on ai-infer1.
+ runnerScaleSetName: "arc-runner-eval"
+ 
+-# Autoscaling configuration. Scale to zero: a ~30s pod start is noise next to
+-# a 1h40m job. Two lets a PR eval and a main eval overlap without queueing;
+-# more would only queue more judge calls on ai-infer1.
++# Autoscaling configuration
+ minRunners: 0
+ maxRunners: 2
+ 
+-# Runner group (optional, leave blank for default)
+-runnerGroup: ""
+-
+-# Listener pods are long-lived control-plane components. Give them a stable
+-# QoS class and the same baseline hardening as the controller.
+-listenerTemplate:
+-  spec:
+-    securityContext:
+-      runAsNonRoot: true
+-      seccompProfile:
+-        type: RuntimeDefault
+-    containers:
+-      - name: listener
+-        securityContext:
+-          allowPrivilegeEscalation: false
+-          capabilities:
+-            drop: ["ALL"]
+-        resources:
+-          requests:
+-            cpu: "25m"
+-            memory: "64Mi"
+-          limits:
+-            cpu: "200m"
+-            memory: "256Mi"
+-
+-# containerMode:dind removed — replaced by the explicit template below so the
+-# dind sidecar can carry resource limits (chart 0.14.2 hard-codes docker:dind with
+-# no resource block under containerMode). Verified via helm render: this reproduces
+-# the chart's dind pod spec exactly, only adding dind resources + a pinned image.
+-# The dind images are already running today via the chart's containerMode injection.
+-
+-# Runner template
+ template:
+   metadata:
+     labels:
+       runner-set: "eval"
+-      arc.factus.dk/network-profile: internal
+-  spec:
+-    automountServiceAccountToken: false
+-    # No host topologySpreadConstraints: spreading over every runner-set pod
+-    # scores as high as the worker5 preference and pushed runners off worker5
+-    # onto the shared workers (2026-11-03). Placement is the affinity below.
+-    # Prefer the dedicated CI node, k8s-worker5 (16 CPU; 7-day average CPU 7%
+-    # to 2026-11-03). Two eval pods request 1 CPU, 4Gi and 24Gi of disk. Every
+-    # ARC set now prefers worker5, so when they are all busy the overflow lands
+-    # on a shared worker; the hard-pinned ai-ops-dk-runner is the one set that
+-    # waits instead. Soft preference plus toleration, as in
+-    # repolevel-values.yaml: while worker5 is down they fall back to a shared
+-    # worker instead of hanging (the 2026-08-06 hotlaps outage). Limits are
+-    # arc-runner's (2 x (dind 4Gi + runner 4Gi) = 16Gi), far above the measured
+-    # use, so they bound a runaway job rather than constrain a normal one.
+-    affinity:
+-      nodeAffinity:
+-        preferredDuringSchedulingIgnoredDuringExecution:
+-          - weight: 100
+-            preference:
+-              matchExpressions:
+-                - key: workload
+-                  operator: In
+-                  values: ["ci"]
+-    tolerations:
+-      - key: ci
+-        operator: Equal
+-        value: "true"
+-        effect: NoSchedule
+-    initContainers:
+-    # Copies the runner's bundled externals into a shared volume for the dind workflow.
+-    - name: init-dind-externals
+-      image: ghcr.io/actions/actions-runner:2.338.2
+-      command: ["cp"]
+-      args: ["-r", "/home/runner/externals/.", "/home/runner/tmpDir/"]
+-      volumeMounts:
+-        - name: dind-externals
+-          mountPath: /home/runner/tmpDir
+-    # Docker-in-Docker sidecar (k8s native sidecar via restartPolicy: Always; RKE2 1.36).
+-    - name: dind
+-      image: docker:29.9.2-dind    # pinned; chart injected the floating docker:dind tag
+-      args:
+-        - dockerd
+-        - --host=unix:///var/run/docker.sock
+-        - --group=$(DOCKER_GROUP_GID)
+-      env:
+-        - name: DOCKER_GROUP_GID
+-          value: "123"
+-      securityContext:
+-        privileged: true
+-      restartPolicy: Always
+-      startupProbe:
+-        exec:
+-          command:
+-            - docker
+-            - info
+-        initialDelaySeconds: 0
+-        timeoutSeconds: 5
+-        failureThreshold: 24
+-        periodSeconds: 5
+-      resources:
+-        limits:
+-          cpu: "4000m"
+-          memory: "4Gi"
+-          ephemeral-storage: "30Gi"
+-        requests:
+-          cpu: "250m"
+-          memory: "1Gi"
+-          ephemeral-storage: "4Gi"
+-      volumeMounts:
+-        - name: work
+-          mountPath: /home/runner/_work
+-        - name: dind-sock
+-          mountPath: /var/run
+-        - name: dind-externals
+-          mountPath: /home/runner/externals
+-    containers:
+-    - name: runner
+-      image: ghcr.io/actions/actions-runner:2.338.2
+-      command: ["/home/runner/run.sh"]
+-      env:
+-      - name: ACTIONS_RUNNER_REQUIRE_JOB_CONTAINER
+-        value: "false"
+-      - name: DOCKER_HOST
+-        value: "unix:///var/run/docker.sock"
+-      - name: RUNNER_WAIT_FOR_DOCKER_IN_SECONDS
+-        value: "120"
+-      resources:
+-        limits:
+-          memory: "4Gi"
+-          cpu: "3000m"
+-          ephemeral-storage: "40Gi"
+-        requests:
+-          memory: "1Gi"
+-          cpu: "250m"
+-          ephemeral-storage: "8Gi"
+-      securityContext:
+-        runAsNonRoot: true
+-        runAsUser: 1001
+-        allowPrivilegeEscalation: true
+-        capabilities:
+-          add:
+-            - SETUID
+-            - SETGID
+-      volumeMounts:
+-        - name: work
+-          mountPath: /home/runner/_work
+-        - name: dind-sock
+-          mountPath: /var/run
+-    volumes:
+-    - name: work
+-      emptyDir:
+-        sizeLimit: 40Gi
+-    - name: dind-sock
+-      emptyDir:
+-        sizeLimit: 64Mi
+-    - name: dind-externals
+-      emptyDir:
+-        sizeLimit: 2Gi
+diff --git a/infrastructure/github-actions-runners-arc/kustomization.yaml b/infrastructure/github-actions-runners-arc/kustomization.yaml
+index 91f95ed7..21f98baa 100644
+--- a/infrastructure/github-actions-runners-arc/kustomization.yaml
++++ b/infrastructure/github-actions-runners-arc/kustomization.yaml
+@@ -1,3 +1,7 @@
++# GitHub Actions self-hosted runner scale sets (factusconsulting GitHub
++# App). Inventory, per-repo usage census and consolidation rules:
++# docs/arc-runners.md. ai-ops-dk has its own sets in
++# infrastructure/ai-ops-runners (separate org, own GitHub App).
+ apiVersion: kustomize.config.k8s.io/v1beta1
+ kind: Kustomization
+ resources:
+diff --git a/infrastructure/github-actions-runners-arc/orglevel-values.yaml b/infrastructure/github-actions-runners-arc/orglevel-values.yaml
+index b3965cc8..d885edfc 100644
+--- a/infrastructure/github-actions-runners-arc/orglevel-values.yaml
++++ b/infrastructure/github-actions-runners-arc/orglevel-values.yaml
+@@ -11,6 +11,14 @@ controllerServiceAccount:
+ # Runner configuration
+ runnerScaleSetName: "arc-runner"
+ 
++# This file is also the pod-template base for arc-runner-eval:
++# runner-scaleset-eval.yaml lists this ConfigMap first in valuesFrom and
++# eval-values.yaml second, so the two merge like consecutive `helm -f` files
++# (the ai-ops-dk-runner / ai-ops-dk-dependabot pattern). arc-runner-eval
++# overrides only its identity, cap and runner-set label — the entire pod
++# template below, its limits and the runner image, are inherited. Change the
++# template here and both scale sets change together.
++
+ # Autoscaling configuration
+ # minRunners 3 (was 1): runners are ephemeral, so every job beyond the warm
+ # ones waits for a new pod — 16–56s measured, most of it the dind startup
+@@ -85,8 +93,11 @@ template:
+         effect: NoSchedule
+     initContainers:
+     # Copies the runner's bundled externals into a shared volume for the dind workflow.
++    # 2.338.2 — the reviewed tag the public, nix, eval and ai-ops sets already
++    # run (see .trivy-cve-map.yaml); unifying the shared template finished
++    # Renovate's pending bump for this set.
+     - name: init-dind-externals
+-      image: ghcr.io/actions/actions-runner:2.337.0
++      image: ghcr.io/actions/actions-runner:2.338.2
+       command: ["cp"]
+       args: ["-r", "/home/runner/externals/.", "/home/runner/tmpDir/"]
+       volumeMounts:
+@@ -132,7 +143,8 @@ template:
+           mountPath: /home/runner/externals
+     containers:
+     - name: runner
+-      image: ghcr.io/actions/actions-runner:2.337.0
++      # Same reviewed tag as the init container; see the note above.
++      image: ghcr.io/actions/actions-runner:2.338.2
+       command: ["/home/runner/run.sh"]
+       env:
+       - name: ACTIONS_RUNNER_REQUIRE_JOB_CONTAINER
+diff --git a/infrastructure/github-actions-runners-arc/runner-scaleset-eval.yaml b/infrastructure/github-actions-runners-arc/runner-scaleset-eval.yaml
+index 4589d5ba..e7524e2f 100644
+--- a/infrastructure/github-actions-runners-arc/runner-scaleset-eval.yaml
++++ b/infrastructure/github-actions-runners-arc/runner-scaleset-eval.yaml
+@@ -24,6 +24,13 @@ spec:
+     - name: actions-runner-controller
+       namespace: arc-system
+   valuesFrom:
++    # Merge order is significant: the base ConfigMap (orglevel-values.yaml)
++    # carries the whole shared pod template; the override (eval-values.yaml)
++    # only re-identifies the set — name, cap, runner-set label. Later entries
++    # win, as in the ai-ops-dk dependabot HelmRelease.
++    - kind: ConfigMap
++      name: arc-runner-orglevel-values
++      valuesKey: values.yaml
+     - kind: ConfigMap
+       name: arc-runner-eval-values
+       valuesKey: values.yaml

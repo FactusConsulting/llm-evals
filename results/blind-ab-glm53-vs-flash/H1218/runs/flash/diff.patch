@@ -1,0 +1,641 @@
+diff --git a/ansible/playbooks/openclaw/README.md b/ansible/playbooks/openclaw/README.md
+index 41ed61a3..17aabbdf 100644
+--- a/ansible/playbooks/openclaw/README.md
++++ b/ansible/playbooks/openclaw/README.md
+@@ -47,9 +47,23 @@ changes the task files `openclaw_upstream` includes or mirrors.
+ 
+ ### Runtime upgrades
+ 
+-`group_vars/openclaw/main.yaml` pins the core and external plugins together.
+-Before changing it, check the npm release's Node.js engine requirement and
+-availability of matching versions for `openclaw_plugins_external`.
++`group_vars/openclaw/main.yaml` declares `openclaw_version` as a release
++floor, not an enforced pin: the release this checkout installs on a fresh
++host and moves a host up to when it runs older. Nothing in the automation
++moves OpenClaw down — a core already on disk at or above the floor, put there
++by the Control UI's upgrade button or by hand, is adopted. The weekly updater
++converges plugins, state migration and the systemd units around whatever core
++is on disk, and a playbook re-run leaves an adopted core in place; plugins
++always pair with the core actually installed, not with the floor.
++
++Before raising the floor, check the npm release's Node.js engine requirement
++and availability of matching versions for `openclaw_plugins_external`.
++
++A UI-upgraded host realigns on the next playbook run: `openclaw_registration`
++reinstalls the units the new release renders differently and
++`openclaw_systemd_overrides` strips any inline secret `Environment=` lines the
++release's own installer wrote back, and the plugin sync pairs the plugins with
++the adopted core. The weekly updater does the same converging on its own.
+ 
+ ```bash
+ # From this directory; the real run stops the gateway and ends agent sessions.
+@@ -85,6 +99,15 @@ complete Doctor's state migration or service registration. The full rerun and
+ health checks above remain required. Do not delete state or migration records
+ to bypass the refusal.
+ 
++Rolling back a bad release is explicit and manual — no scheduled or playbook
++run downgrades on its own:
++
++```bash
++# On the openclaw host, as the openclaw user: converges onto the given
++# release, plugins included, and restarts the services around it.
++~openclaw/.openclaw/scripts/update-openclaw.sh --pin 2026.11.7
++```
++
+ **Plugins blocked by an invalid config:** the plugin run needs a config the new
+ core accepts, and Doctor, which repairs the config, can be blocked by the old
+ plugins above. On 2026.11.5 the key that started this loop was a legacy
+@@ -166,7 +189,7 @@ templates/
+   openclaw.json.j2         # the whole gateway config
+   agent-instructions/      # per-agent AGENTS.md
+   scripts/
+-    update-openclaw.sh.j2  # installs the pinned openclaw_version, restarts services
++    update-openclaw.sh.j2  # brings the core to the openclaw_version floor, restarts services
+ ```
+ 
+ ## Scope
+@@ -183,7 +206,8 @@ Ansible manages:
+   `--tags docker-prune`): build cache unused for `openclaw_docker_prune_keep`
+   and dangling images. Tagged images are kept, so a superseded LiteLLM tag or an
+   agent's old image stays until someone removes it.
+-- The OpenClaw install, pinned by `openclaw_version`, and its updates
++- The OpenClaw install, floored by `openclaw_version` and never downgraded
++  (a Control-UI upgrade above the floor is adopted), and its updates
+   (`update-openclaw.sh`)
+ - `openclaw.json` — models, channels, and agent registration
+ - `.env` — API keys and secrets, rendered by `openclaw_env_file` from
+diff --git a/ansible/playbooks/openclaw/group_vars/openclaw/main.yaml b/ansible/playbooks/openclaw/group_vars/openclaw/main.yaml
+index f1bc2371..f14d26a2 100644
+--- a/ansible/playbooks/openclaw/group_vars/openclaw/main.yaml
++++ b/ansible/playbooks/openclaw/group_vars/openclaw/main.yaml
+@@ -2,14 +2,19 @@
+ # Non-secret OpenClaw defaults tracked in Git.
+ # Secrets are HashiCorp Vault lookups in group_vars/openclaw/vars.yaml.
+ 
+-# OpenClaw npm package version — single source of truth. Both the
++# OpenClaw npm package release floor — single source of truth. Both the
+ # fresh-host install in openclaw-setup.yaml and the rendered
+ # update-openclaw.sh script (templated from
+ # templates/scripts/update-openclaw.sh.j2) read this variable, so the
+-# two install paths cannot drift. Pinning replaces the historical
+-# `openclaw@latest` (a foot-gun: re-runs silently picked up whatever
+-# npm tagged latest). Bump deliberately, then re-run
+-# openclaw-update.yaml to roll forward.
++# two install paths cannot drift. It is a floor, not an enforced
++# version: nothing in the automation ever moves OpenClaw down, so a
++# release installed above it — by the Control UI's upgrade button or by
++# hand — is adopted, and plugins and state migrations converge around
++# it. Roll the fleet forward deliberately by bumping this variable and
++# re-running openclaw-update.yaml (the floor replaces the historical
++# `openclaw@latest`, a foot-gun: re-runs silently picked up whatever
++# npm tagged latest). The one way down is the updater's explicit
++# `--pin <version>` rollback.
+ openclaw_version: "2026.11.8"
+ 
+ # V8 old-space ceiling for the gateway, in MiB. openclaw's installer would size
+diff --git a/ansible/playbooks/openclaw/openclaw-update.yaml b/ansible/playbooks/openclaw/openclaw-update.yaml
+index 6ae205fd..7a707b7e 100644
+--- a/ansible/playbooks/openclaw/openclaw-update.yaml
++++ b/ansible/playbooks/openclaw/openclaw-update.yaml
+@@ -1,5 +1,5 @@
+ ---
+-# openclaw-update.yaml — Update OpenClaw to latest and configure auto-updates.
++# openclaw-update.yaml — Deploy the OpenClaw updater and configure auto-updates.
+ #
+ # What this does:
+ #   1. Deploys the update script to the openclaw server.
+@@ -7,6 +7,11 @@
+ #   3. Deploys the gateway and node drop-ins and reinstalls a stale unit, as
+ #      openclaw-setup.yaml does (roles/openclaw_registration).
+ #
++# The script brings the core to at least `openclaw_version` (a floor, not an
++# enforced pin: a Control-UI upgrade above it is adopted, never downgraded)
++# and converges plugins, state migration and services around whatever core
++# is on disk.
++#
+ # NOTE: OpenClaw updates occasionally include breaking changes (config schema
+ # changes, new required packages, exec security policy changes). When a major
+ # version increment happens, check the release notes before the next auto-update
+@@ -351,8 +356,8 @@
+     # (Slack, 2026-09-14). Gated exactly like the core-update tasks above, so
+     # only --tags run (or --tags plugins) reaches it and the core is always in
+     # place first. Scheduled updates are covered by the rendered script, which
+-    # installs the plugins itself.
+-    - name: Bring the openclaw plugins to the pinned release
++    # installs the plugins itself, against the core on disk.
++    - name: Bring the openclaw plugins to the installed core release
+       ansible.builtin.include_role:
+         name: openclaw_plugins
+         tasks_from: sync.yaml
+diff --git a/ansible/playbooks/openclaw/templates/scripts/update-openclaw.sh.j2 b/ansible/playbooks/openclaw/templates/scripts/update-openclaw.sh.j2
+index a6558ed9..7b891c8b 100644
+--- a/ansible/playbooks/openclaw/templates/scripts/update-openclaw.sh.j2
++++ b/ansible/playbooks/openclaw/templates/scripts/update-openclaw.sh.j2
+@@ -1,30 +1,46 @@
+ #!/usr/bin/env bash
+-# update-openclaw.sh — Enforce the pinned OpenClaw version via pnpm, then restart services.
++# update-openclaw.sh — Bring OpenClaw to at least the openclaw_version floor, then restart services.
+ #
+ # Rendered by ansible from `templates/scripts/update-openclaw.sh.j2`. The
+-# version below is the single source of truth `openclaw_version` from
+-# `group_vars/openclaw/main.yml`. Bump the variable, re-deploy this
+-# script, run it. Pinning replaces the historical `@latest` foot-gun
+-# (re-runs silently picked up whatever npm tagged latest).
++# floor below is the single source of truth `openclaw_version` from
++# `group_vars/openclaw/main.yaml`. Bump the variable, re-deploy this
++# script, run it. The floor replaces the historical `@latest` foot-gun
++# (re-runs silently picked up whatever npm tagged latest) without being an
++# enforced pin: a core already on disk at or above the floor — installed by
++# the Control UI's upgrade button or by hand — is ADOPTED, never downgraded.
++# A weekly timer that downgraded would undo the UI button. Roll the estate
++# forward by bumping `openclaw_version`; the one way down is an explicit
++# `--pin <version>` run.
+ #
+ # Designed to run as the openclaw user (systemd user service or cron).
+-# Behaviour: pnpm install -g openclaw@<pinned> is idempotent, but "already
+-# installed" is NOT the same as "already deployed" — the no-op path requires
+-# the RUNNING gateway to be on the pinned version too. Without that check a
+-# half-finished earlier run (package installed, restart never reached) makes
+-# every later run exit 0 while the old process keeps serving. A re-run on a
+-# host with a NEWER version installed will DOWNGRADE to the pinned version
+-# (this is the intended enforcement semantic; bump `openclaw_version` first
+-# if that's not what you want).
++# Behaviour: "already installed" is NOT the same as "already deployed" — the
++# no-op path requires the RUNNING gateway to be on the converged version too.
++# Without that check a half-finished earlier run (package installed, restart
++# never reached) makes every later run exit 0 while the old process keeps
++# serving. An adopted core the gateway has not yet restarted onto gets the
++# same migration-and-restart treatment as an ansible-driven one.
+ #
+ # Usage:
+-#   update-openclaw.sh             # enforce pin (no-op if already on it)
++#   update-openclaw.sh             # converge to the floor (no-op if already there)
+ #   update-openclaw.sh --force     # restart even if version unchanged
++#   update-openclaw.sh --pin 2026.11.7   # explicit downgrade, for a rollback
+ 
+ set -euo pipefail
+ 
+ FORCE=false
+-for arg in "$@"; do [[ "$arg" == "--force" ]] && FORCE=true; done
++PIN_OVERRIDE=""
++while (( $# > 0 )); do
++  case "$1" in
++    --force) FORCE=true ;;
++    --pin)
++      [[ $# -ge 2 ]] || { echo "usage: update-openclaw.sh [--force] [--pin <version>]" >&2; exit 2; }
++      PIN_OVERRIDE=$2
++      shift
++      ;;
++    *) echo "usage: update-openclaw.sh [--force] [--pin <version>]" >&2; exit 2 ;;
++  esac
++  shift
++done
+ 
+ export HOME=/home/openclaw
+ export PNPM_HOME=/home/openclaw/.local/share/pnpm
+@@ -71,10 +87,39 @@ trap 'log "Received SIGTERM"; exit 143' TERM
+ trap 'log "Received SIGINT"; exit 130' INT
+ trap 'log "Received SIGHUP"; exit 129' HUP
+ 
+-# ── Current version ────────────────────────────────────────────────────────────
++# ── Current version and target ────────────────────────────────────────────────
+ BEFORE=$("$OC" --version 2>/dev/null | grep -oP '\d{4}\.\d+\.\d+(-[0-9A-Za-z.]+)?' || echo "unknown")
+ log "Current version: $BEFORE"
+ 
++# The floor is a floor, not a pin: a core on disk at or above it is adopted,
++# so a Control-UI upgrade survives this run. Comparison is on the release
++# triple with a pre-release suffix (`-beta.1`) counting as below its own
++# release — the same rule roles/openclaw_runtime and roles/openclaw_plugins
++# apply in Jinja, so all three converge on the same core.
++PIN="{{ openclaw_version }}"
++if [[ -n "$PIN_OVERRIDE" ]]; then
++  TARGET=$PIN_OVERRIDE
++  log "Explicit --pin requested: converging to $TARGET (this may downgrade)."
++elif [[ "$BEFORE" == "unknown" ]]; then
++  TARGET=$PIN
++elif [[ "${BEFORE%%-*}" != "${PIN%%-*}" ]]; then
++  # Different release triples: newest wins.
++  if [[ "$(printf '%s\n%s\n' "${BEFORE%%-*}" "${PIN%%-*}" | sort -V | tail -1)" == "${BEFORE%%-*}" ]]; then
++    TARGET=$BEFORE
++    log "Core $BEFORE is above the $PIN floor — adopting it; nothing is downgraded."
++  else
++    TARGET=$PIN
++  fi
++else
++  # Same triple: a pre-release suffix sits below the plain release.
++  if [[ "$BEFORE" == *-* ]]; then
++    TARGET=$PIN
++  else
++    TARGET=$BEFORE
++    log "Core $BEFORE is at the $PIN floor — adopting it; nothing is downgraded."
++  fi
++fi
++
+ # ── Update ─────────────────────────────────────────────────────────────────────
+ # Ensure openclaw's postinstall build script is approved before installing.
+ # pnpm v10+ blocks lifecycle scripts by default; add openclaw to the allowlist
+@@ -96,15 +141,21 @@ else
+   log "Added openclaw to pnpm onlyBuiltDependencies"
+ fi
+ 
+-# Pinned version comes from `openclaw_version` in
+-# `group_vars/openclaw/main.yml` — single source of truth. The
+-# `openclaw-setup.yaml` task that seeds fresh hosts uses the same
+-# variable so the two installs cannot drift.
+-log "Running: pnpm install -g openclaw@{{ openclaw_version }}"
+-# Bounded, like every step here that waits on something external: the unit has
+-# no start deadline (see openclaw-update.yaml), so a hang must end here. Every
+-# timeout carries -k: a command that ignores SIGTERM is killed 30 s later.
+-timeout -k 30 30m "$PNPM" install -g openclaw@{{ openclaw_version }} 2>&1
++# The floor comes from `openclaw_version` in `group_vars/openclaw/main.yaml`
++# — single source of truth. The `openclaw-setup.yaml` task that seeds fresh
++# hosts applies the same floor, so the two install paths cannot drift. The
++# install runs only when it moves the core — up from below the floor, or an
++# explicit --pin, which always reinstalls and so doubles as the repair path
++# for a half-installed package.
++if [[ -n "$PIN_OVERRIDE" || "$TARGET" != "$BEFORE" ]]; then
++  log "Running: pnpm install -g openclaw@$TARGET"
++  # Bounded, like every step here that waits on something external: the unit has
++  # no start deadline (see openclaw-update.yaml), so a hang must end here. Every
++  # timeout carries -k: a command that ignores SIGTERM is killed 30 s later.
++  timeout -k 30 30m "$PNPM" install -g "openclaw@$TARGET" 2>&1
++else
++  log "Core $BEFORE is already on disk — skipping the package install."
++fi
+ 
+ # Run postinstall manually in case pnpm still skipped it (cached package).
+ # This installs bundled plugin deps (e.g. @buape/carbon) that postinstall provides.
+@@ -135,13 +186,13 @@ log "Running gateway version: ${RUNNING:-<not running>}"
+ 
+ # Plugins are part of "up to date": a plugin left behind by an earlier failed
+ # run would otherwise never be retried, because core and gateway already match
+-# the pin. An unreadable plugin list counts as stale rather than converged.
++# the floor. An unreadable plugin list counts as stale rather than converged.
+ PLUGIN_IDS="{% for p in openclaw_plugins_external %}{{ p.id }}{{ " " if not loop.last }}{% endfor %}"
+ count_stale_plugins() {
+   timeout -k 30 5m "$OC" plugins list --json 2>/dev/null | python3 -c '
+ import json, re, sys
+ want = set(sys.argv[1].split())
+-pin = sys.argv[2]
++core = sys.argv[2]
+ raw = sys.stdin.read()
+ obj = None
+ for m in re.finditer(r"[{\[]", raw):
+@@ -156,11 +207,11 @@ if obj is None:
+     print(len(want))
+ else:
+     have = {p.get("id"): p.get("version") for p in obj.get("plugins", [])}
+-    print(sum(1 for i in want if have.get(i) != pin))
+-' "$PLUGIN_IDS" "{{ openclaw_version }}"
++    print(sum(1 for i in want if have.get(i) != core))
++' "$PLUGIN_IDS" "$AFTER"
+ }
+ PLUGINS_STALE=$(count_stale_plugins || echo 1)
+-log "Plugins off the pin: ${PLUGINS_STALE:-unknown}"
++log "Plugins off the converged core: ${PLUGINS_STALE:-unknown}"
+ 
+ if [[ "$BEFORE" == "$AFTER" && "$RUNNING" == "$AFTER" && "${PLUGINS_STALE:-1}" == "0" && "$FORCE" == "false" ]]; then
+   log "Already up to date and the gateway is running $RUNNING — nothing to do."
+@@ -195,7 +246,7 @@ fi
+ # Only a core the gateway has not yet run needs it: plugin drift alone migrates
+ # nothing, and doctor holds the state database for minutes.
+ if [[ "$BEFORE" != "$AFTER" || "$RUNNING" != "$AFTER" || "$FORCE" == "true" ]]; then
+-  log "Migrating on-disk state for {{ openclaw_version }}..."
++  log "Migrating on-disk state for $AFTER..."
+   mkdir -p "$HOME/.openclaw/backups"
+   cp -a "$HOME/.openclaw/openclaw.json" \
+     "$HOME/.openclaw/backups/openclaw.json.pre-doctor.$(date -u +%Y%m%dT%H%M%SZ)" 2>/dev/null || true
+@@ -206,22 +257,23 @@ if [[ "$BEFORE" != "$AFTER" || "$RUNNING" != "$AFTER" || "$FORCE" == "true" ]];
+     exit 1
+   fi
+ else
+-  log "Core {{ openclaw_version }} already running — only plugins are off the pin, skipping doctor."
++  log "Core $AFTER already running — only plugins are off it, skipping doctor."
+ fi
+ 
+-# ── Plugins at the pinned core ────────────────────────────────────────────────
+-# A plugin built against another core breaks at runtime, so the weekly timer has
+-# to move both. Execution only reaches here on a real upgrade or --force, and
+-# plugin writes need the gateway down, which it now is. Failures are collected
+-# rather than fatal: the services come back first, then the script exits
+-# non-zero so systemd marks the run failed.
++# ── Plugins at the converged core ─────────────────────────────────────────────
++# A plugin built against another core breaks at runtime, so the run has to
++# move both, to the core actually on disk ($AFTER — an adopted Control-UI
++# upgrade included). Execution only reaches here on a real upgrade or
++# --force, and plugin writes need the gateway down, which it now is. Failures
++# are collected rather than fatal: the services come back first, then the
++# script exits non-zero so systemd marks the run failed.
+ PLUGIN_FAILURES=0
+ for entry in {% for p in openclaw_plugins_external %}"{{ p.spec }}|{{ p.id }}"{{ " " if not loop.last }}{% endfor %}; do
+   pkg="${entry%%|*}"
+   id="${entry##*|}"
+-  log "Installing plugin $id at {{ openclaw_version }}..."
+-  if ! (cd "$HOME" && timeout -k 30 15m "$OC" plugins install "$pkg@{{ openclaw_version }}" --force) 2>&1; then
+-    log "WARN: plugin $id failed to reach {{ openclaw_version }}"
++  log "Installing plugin $id at $AFTER..."
++  if ! (cd "$HOME" && timeout -k 30 15m "$OC" plugins install "$pkg@$AFTER" --force) 2>&1; then
++    log "WARN: plugin $id failed to reach $AFTER"
+     PLUGIN_FAILURES=$((PLUGIN_FAILURES + 1))
+   fi
+ done
+@@ -316,7 +368,7 @@ SERVICES_STOPPED=false
+ rm -f "$SERVICES_STOPPED_MARKER"
+ 
+ if [[ "${PLUGIN_FAILURES:-0}" -gt 0 ]]; then
+-  log "ERROR: $PLUGIN_FAILURES plugin(s) did not reach {{ openclaw_version }} — gateway is up on a mixed set"
++  log "ERROR: $PLUGIN_FAILURES plugin(s) did not reach $AFTER — gateway is up on a mixed set"
+   exit 1
+ fi
+ log "Update complete: $BEFORE → $AFTER"
+diff --git a/ansible/roles/openclaw_plugins/tasks/sync.yaml b/ansible/roles/openclaw_plugins/tasks/sync.yaml
+index bc156ede..75fab7ed 100644
+--- a/ansible/roles/openclaw_plugins/tasks/sync.yaml
++++ b/ansible/roles/openclaw_plugins/tasks/sync.yaml
+@@ -19,13 +19,30 @@
+   check_mode: false
+   tags: [plugins]
+ 
++# Plugins must pair with the core actually on disk, not the group_vars floor:
++# a core installed above the floor — by the Control UI's upgrade button or by
++# hand — is adopted (openclaw_runtime/tasks/install.yaml applies the same
++# rule), and syncing plugins to the floor would pair them with a core they
++# were not built against.
++- name: Read the installed openclaw core release
++  ansible.builtin.command: "{{ openclaw_cli }} --version"
++  become: true
++  become_user: "{{ openclaw_user }}"
++  environment: "{{ openclaw_path_env }}"
++  register: openclaw_plugins_core_version
++  changed_when: false
++  failed_when: false
++  check_mode: false
++  tags: [plugins]
++
+ - name: Name the plugins to install or bring to the core release
+   ansible.builtin.set_fact:
++    openclaw_plugins_core_release: "{{ _core_release }}"
+     openclaw_plugins_present: "{{ _present }}"
+     openclaw_plugins_wanted: >-
+       {{ openclaw_plugins_external
+          | rejectattr('id', 'in', _present | selectattr('version', 'defined')
+-                                          | selectattr('version', 'equalto', openclaw_version)
++                                          | selectattr('version', 'equalto', _core_release)
+                                           | map(attribute='id') | list)
+          | list }}
+   vars:
+@@ -33,6 +50,20 @@
+       {{ (openclaw_plugins_list.stdout
+           | regex_search('\{\s*"workspaceDir"[\s\S]*') | default('{}', true)
+           | from_json).plugins | default([]) }}
++    # The floor rule from openclaw_runtime/tasks/install.yaml: a core at or
++    # above openclaw_version is adopted; an unreadable one reads as below the
++    # floor, which installs the floor release.
++    _installed_core: >-
++      {{ (openclaw_plugins_core_version.stdout | default(''))
++         | regex_search('\d{4}\.\d+\.\d+(-[0-9A-Za-z.]+)?') | default('', true) }}
++    _core_release: >-
++      {{ openclaw_version
++         if (not _installed_core
++             or (_installed_core | regex_replace('-.*$', '')
++                 is version(openclaw_version | regex_replace('-.*$', ''), '<'))
++             or (_installed_core | regex_replace('-.*$', '')
++                 == openclaw_version | regex_replace('-.*$', '') and '-' in _installed_core))
++         else _installed_core }}
+   tags: [plugins]
+ 
+ # systemd_service resolves the unit even in check mode, so a --check run against
+@@ -65,7 +96,7 @@
+     # pinned core with a newer plugin. --force replaces a present one.
+     - name: Install the plugins at the core release
+       ansible.builtin.command: >-
+-        {{ openclaw_cli }} plugins install {{ item.spec }}@{{ openclaw_version }} --force
++        {{ openclaw_cli }} plugins install {{ item.spec }}@{{ openclaw_plugins_core_release }} --force
+       args:
+         chdir: "{{ openclaw_home }}"
+       become: true
+diff --git a/ansible/roles/openclaw_runtime/tasks/install.yaml b/ansible/roles/openclaw_runtime/tasks/install.yaml
+index 12d0ec31..b00ff36a 100644
+--- a/ansible/roles/openclaw_runtime/tasks/install.yaml
++++ b/ansible/roles/openclaw_runtime/tasks/install.yaml
+@@ -9,8 +9,9 @@
+   ansible.builtin.include_tasks: temp_root.yaml
+   tags: [always]
+ 
+-# pnpm seeds `{{ openclaw_cli }}` at the pinned version, and is not gated on
+-# the binary existing — a bumped `openclaw_version` must apply.
++# pnpm seeds `{{ openclaw_cli }}` at the floor release, and the install below
++# is gated on a version read first — a bumped `openclaw_version` must apply,
++# a host already at or above it must not be moved.
+ - name: Check whether openclaw is already installed
+   ansible.builtin.stat:
+     path: "{{ openclaw_cli }}"
+@@ -31,29 +32,55 @@
+   when: openclaw_cli_before.stat.exists
+   tags: [always]
+ 
++# `openclaw_version` is a floor, not an enforced version: a core on disk at or
++# above it — installed by the Control UI's upgrade button or by hand — is
++# adopted, and nothing here moves OpenClaw down. Comparison is on the release
++# triple with a pre-release suffix (`-beta.1`) counting as below its own
++# release; the rendered update-openclaw.sh applies the same rule in bash, and
++# openclaw_plugins pairs plugins with the core on disk by it too. An
++# unreadable version counts as below the floor, which is the safe side: the
++# install runs and converges the host onto the floor.
++- name: Compare the installed core with the openclaw_version floor
++  ansible.builtin.set_fact:
++    openclaw_core_below_floor: >-
++      {{ not _installed_core
++         or (_installed_triple is version(_floor_triple, '<'))
++         or (_installed_triple == _floor_triple and '-' in _installed_core) }}
++  vars:
++    _installed_core: >-
++      {{ (openclaw_version_before.stdout | default(''))
++         | regex_search('\d{4}\.\d+\.\d+(-[0-9A-Za-z.]+)?') | default('', true) }}
++    _installed_triple: "{{ _installed_core | regex_replace('-.*$', '') }}"
++    _floor_triple: "{{ openclaw_version | regex_replace('-.*$', '') }}"
++  tags: [always]
++
+ # Before the install, not after: pnpm repoints the stable CLI, and the six-hour
+ # restart timer would then load the new core with the old plugins.
+ - name: Refuse a core upgrade this run cannot follow with the plugin sync
+   ansible.builtin.fail:
+     msg: >-
+-      openclaw would move to {{ openclaw_version }}, but the selected tags
+-      exclude the plugin sync, which would leave the new core with plugins built
+-      against the old one. Re-run without --tags, or add --tags plugins.
++      openclaw would move from
++      {{ _installed_core if _installed_core else '(unreadable)' }} to
++      {{ openclaw_version }}, but the selected tags exclude the plugin sync,
++      which would leave the new core with plugins built against the old one.
++      Re-run without --tags, or add --tags plugins.
+   vars:
+-    # The token, compared for equality: a substring test passes 2026.9.4 against
+-    # an installed 2026.9.40 or 2026.9.4-beta. An unreadable version counts as a
+-    # change, which is the safe side of this gate.
+     _installed_core: >-
+       {{ (openclaw_version_before.stdout | default(''))
+          | regex_search('\d{4}\.\d+\.\d+(-[0-9A-Za-z.]+)?') | default('', true) }}
+   when:
+     - openclaw_cli_before.stat.exists
+-    - _installed_core != openclaw_version
++    - openclaw_core_below_floor | bool
+     - "'all' not in ansible_run_tags"
+     - not (ansible_run_tags | intersect(['plugins']))
+   tags: [always]
+ 
+ - name: Ensure pnpm openclaw install (seeds ~/.local/bin/openclaw on fresh hosts)
++  # Only a move runs the install: a missing CLI, or a core below the floor. A
++  # core already at or above the floor is adopted and left as installed — the
++  # same rule the rendered update-openclaw.sh applies weekly — so a setup
++  # re-run never downgrades a Control-UI upgrade.
++  when: not openclaw_cli_before.stat.exists or openclaw_core_below_floor | bool
+   become: true
+   become_user: "{{ openclaw_user }}"
+   environment: "{{ openclaw_path_env }}"
+@@ -63,15 +90,23 @@
+   args:
+     executable: /bin/bash
+   register: gateway_seed_install
+-  # pnpm prints "Progress: resolved" on a no-op too, so its output says nothing
+-  # about a change. The install succeeded, so the pin is what is installed now:
+-  # it changed exactly when the CLI was missing or on another release.
++  # The gate above means a run here is exactly a move: the floor ends up
++  # installed, which the pre-install version read did not show.
++  changed_when: true
++  tags: [always]
++
++# Downstream consumers key off the core actually on disk, not the floor: the
++# sanity summary reports it, and openclaw_plugins re-derives the same rule so
++# tag-filtered runs of other plays get it too.
++- name: Record the core release the play converges around
++  ansible.builtin.set_fact:
++    # `| bool`: the fact above templated into a "True"/"False" string, which
++    # Jinja would otherwise treat as truthy in both branches.
++    openclaw_core_effective_version: "{{ openclaw_version if openclaw_core_below_floor | bool else _installed_core }}"
+   vars:
+-    _core_before: >-
++    _installed_core: >-
+       {{ (openclaw_version_before.stdout | default(''))
+-         | regex_search('\d{4}\.\d+\.\d+(-[0-9A-Za-z.]+)?') | default('', true) }}
+-  changed_when: >-
+-    not openclaw_cli_before.stat.exists or _core_before != openclaw_version
++         | regex_search('\d{4}\.\d+\.\d+(-[0-9A-Za-z.]+)?') | default(openclaw_version, true) }}
+   tags: [always]
+ 
+ # A core release can require an on-disk state migration, and the gateway then
+@@ -80,19 +115,15 @@
+ # deploy. Migrate here, while someone is watching. `doctor --fix` rewrites the
+ # config, so the copy is taken first.
+ - name: Migrate on-disk state after a core upgrade
+-  vars:
+-    # It stops the services and lets doctor rewrite the config, so it is gated
+-    # on the release installed before this run, which is also what decides the
+-    # install's changed state above.
+-    _core_before: >-
+-      {{ (openclaw_version_before.stdout | default(''))
+-         | regex_search('\d{4}\.\d+\.\d+(-[0-9A-Za-z.]+)?') | default('', true) }}
+   when:
+-    # An unreadable version is not evidence of a match: migrate, which is
+-    # idempotent, rather than skip and meet maintenance_required at the next
+-    # timer-driven restart.
++    # An install that ran moved the core up to the floor, and the gateway may
++    # not have run it yet. A host already at or above the floor was adopted
++    # and migrates nothing here: the weekly update-openclaw.sh converges an
++    # adopted core the gateway has not restarted onto, via its running-gateway
++    # check. An unreadable version reads as below the floor, so the install
++    # ran and the migration — which is idempotent — is on the safe side.
+     - openclaw_cli_before.stat.exists
+-    - _core_before != openclaw_version
++    - gateway_seed_install is changed
+     - not ansible_check_mode
+   tags: [always]
+   block:
+@@ -168,4 +199,3 @@
+           openclaw doctor --fix failed after the services were stopped. They were
+           started again; the copy taken before the migration is under
+           {{ openclaw_home }}/.openclaw/backups/."
+-
+diff --git a/ansible/roles/openclaw_sanity_checks/tasks/main.yaml b/ansible/roles/openclaw_sanity_checks/tasks/main.yaml
+index 2b5947b5..12500bda 100644
+--- a/ansible/roles/openclaw_sanity_checks/tasks/main.yaml
++++ b/ansible/roles/openclaw_sanity_checks/tasks/main.yaml
+@@ -139,7 +139,7 @@
+   # anyone opening the browser; the dashboard is optional human monitoring.
+   ansible.builtin.debug:
+     msg:
+-      - "OpenClaw {{ openclaw_version }} healthy (gateway probed on /healthz)."
++      - "OpenClaw {{ openclaw_core_effective_version | default(openclaw_version) }} healthy (gateway probed on /healthz)."
+       - "Dashboard: https://openclaw.factus.dk/#token=<token>"
+       - "Token: vault kv get -mount=kv -field=auth_token openclaw/openclaw-gateway"
+       # Rendered from openclaw_local_providers so this message has no second
+diff --git a/scripts/ci/tests/test_openclaw_update_script.py b/scripts/ci/tests/test_openclaw_update_script.py
+index 40f597f3..1ea4ac9b 100644
+--- a/scripts/ci/tests/test_openclaw_update_script.py
++++ b/scripts/ci/tests/test_openclaw_update_script.py
+@@ -36,7 +36,8 @@ OPENCLAW_STUB = textwrap.dedent(
+     echo "openclaw $*" >> "$STUB_LOG"
+     case "$1 $2" in
+       "--version ") cat "$STUB_DIR/version" ;;
+-      "plugins list") echo '{"plugins": []}' ;;
++      "plugins list")
++        if [[ -e "$STUB_DIR/plugins.json" ]]; then cat "$STUB_DIR/plugins.json"; else echo '{"plugins": []}'; fi ;;
+       "plugins install") ;;
+       "doctor --fix")
+         touch "$STUB_DIR/doctor-started"
+@@ -141,6 +142,55 @@ def test_a_killed_migration_restarts_the_services(harness):
+     assert not harness["marker"].exists()
+ 
+ 
++def test_a_core_above_the_floor_is_adopted_not_downgraded(harness):
++    """The Control UI's upgrade button installed a newer release: the weekly
++    run must converge around it. A downgrade here would undo the button, so
++    pnpm must not run at all, and plugins pair with the adopted core."""
++    (harness["stub"] / "version").write_text("OpenClaw 2026.10.1 (stub)\n")
++    result = subprocess.run(["bash", str(harness["script"])], env=harness["env"],
++                            capture_output=True, text=True, timeout=120)
++    assert result.returncode == 0, result.stdout + result.stderr
++
++    log = calls(harness)
++    assert not [c for c in log if c.startswith("pnpm install")], log
++    assert "adopting it; nothing is downgraded" in result.stdout, result.stdout
++    # The gateway is not running the adopted core yet, so the run still
++    # migrates, converges the plugins onto it and restarts the services.
++    assert "openclaw doctor --fix" in log, log
++    assert "openclaw plugins install @openclaw/slack@2026.10.1 --force" in log, log
++    assert "systemctl --user restart openclaw-gateway.service" in log, log
++    assert "systemctl --user start openclaw-node.service" in log, log
++
++
++def test_a_converged_host_at_the_floor_is_a_no_op(harness):
++    """Core, running gateway and plugins all on the floor: nothing runs. A
++    regression here restarts the gateway every week, which kills every agent
++    session."""
++    (harness["stub"] / "version").write_text("OpenClaw 2026.9.8 (stub)\n")
++    (harness["stub"] / "plugins.json").write_text(
++        '{"plugins": [{"id": "slack", "version": "2026.9.8"}]}')
++    # The script finds the running gateway through `ps -o args=` on a process
++    # whose command line names its own openclaw@version. `executable=` makes
++    # `sleep` run with a doctored argv: bash -c would exec away the extra
++    # arguments, and the pattern must live in the process's own args.
++    fake = subprocess.Popen(
++        ["openclaw.mjs gateway openclaw@2026.9.8/node_modules/openclaw/dist/openclaw.mjs", "120"],
++        executable=shutil.which("sleep"))
++    try:
++        result = subprocess.run(["bash", str(harness["script"])], env=harness["env"],
++                                capture_output=True, text=True, timeout=120)
++    finally:
++        fake.kill()
++        fake.wait(timeout=10)
++    assert result.returncode == 0, result.stdout + result.stderr
++
++    log = calls(harness)
++    assert "nothing to do" in result.stdout, result.stdout
++    assert not [c for c in log if c.startswith("pnpm install")], log
++    assert not [c for c in log if "doctor --fix" in c], log
++    assert not [c for c in log if "systemctl --user stop" in c], log
++
++
+ def test_the_node_waits_for_a_healthy_gateway_and_survives_a_failed_start(harness):
+     env = {**harness["env"], "STUB_HEALTH_FAILS": "1", "STUB_NODE_FAILS": "1"}
+     result = subprocess.run(["bash", str(harness["script"])], env=env,

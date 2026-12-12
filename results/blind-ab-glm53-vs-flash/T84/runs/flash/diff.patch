@@ -1,0 +1,338 @@
+diff --git a/.github/workflows/check-ccusage.yml b/.github/workflows/check-ccusage.yml
+new file mode 100644
+index 0000000..b044b4f
+--- /dev/null
++++ b/.github/workflows/check-ccusage.yml
+@@ -0,0 +1,226 @@
++name: check-ccusage
++
++# Ship every ccusage release without a human in the loop.
++#
++# Renovate alone turned out not to be enough: its PRs wait for a merge, and the
++# pin can drift several releases behind npm's `latest` (it sat on 20.0.49 while
++# 20.1.3 was current). This workflow closes that gap. Hourly it:
++#
++#   1. Fetches the version npm's `latest` dist-tag points at. When it is newer
++#      than the pin in CCUSAGE_VERSION, commits the bump straight to main — a
++#      bot version bump, the one class of change AGENTS.md allows on main
++#      without review.
++#   2. Dispatches auto-release.yml itself, because a push made with
++#      GITHUB_TOKEN does not trigger other workflows (workflow_dispatch is the
++#      documented exception), so the bump would otherwise sit unreleased until
++#      the next human push that touched the file.
++#   3. Independently of the bump: when main's pin is newer than the newest
++#      release tag's, dispatches auto-release anyway. That retries a release
++#      whose bump landed but whose tag/release failed, every hour, until it
++#      lands.
++#
++# Renovate (renovate.json) stays as an independent backstop: its npm custom
++# manager opens the same bump PR, and a merged Renovate PR triggers
++# auto-release.yml through the normal push event. Whoever lands the bump
++# first wins; the other becomes a no-op, and auto-release's own idempotence
++# (skip when HEAD is already tagged, next-patch versioning) absorbs the rest.
++#
++# Degraded mode: if the direct push is refused (branch protection), the bump
++# falls back to a PR. PRs created with GITHUB_TOKEN do not run CI on
++# themselves, so that PR cannot auto-merge — it waits for a human, and
++# Renovate's parallel PR (which does run CI normally) is the likelier route.
++# The hourly loop re-tries the direct push first every run, so the fallback
++# only ever opens once per pending version.
++
++on:
++  schedule:
++    # Hourly, off the hour to keep clear of the top-of-hour cron stampede.
++    - cron: "23 * * * *"
++  workflow_dispatch:
++
++permissions:
++  contents: write        # push the version-bump commit to main
++  actions: write         # dispatch auto-release.yml
++  pull-requests: write   # fallback PR when the direct push is refused
++
++concurrency:
++  group: check-ccusage
++  cancel-in-progress: false
++
++jobs:
++  check:
++    runs-on: arc-runner-public
++    timeout-minutes: 10
++    steps:
++      - uses: actions/checkout@v7
++        with:
++          # Full history: the released-ness check below reads CCUSAGE_VERSION
++          # out of the newest v* tag.
++          fetch-depth: 0
++
++      # The scheduled event pins whatever commit was newest when the run was
++      # queued; re-sync onto origin/main so the comparison and the push see
++      # the current branch.
++      - name: Reconcile with origin/main
++        run: |
++          set -euo pipefail
++          git fetch origin main
++          git reset --hard origin/main
++
++      - name: Compare pinned ccusage with npm latest
++        id: check
++        run: |
++          set -euo pipefail
++          pinned="$(tr -d '\n' < CCUSAGE_VERSION)"
++          latest="$(curl -fsSL --retry 3 --retry-delay 5 \
++            https://registry.npmjs.org/ccusage/latest \
++            | python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])')"
++          # Only ever act on a plain x.y.z: anything else from the registry
++          # must abort, not be interpolated into git/curl commands below.
++          if ! echo "$latest" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
++            echo "::error::npm dist-tags.latest for ccusage is '$latest', not x.y.z"
++            exit 1
++          fi
++          verdict="$(python3 -c '
++          import sys
++          def vt(v):
++              try:
++                  return tuple(int(p) for p in v.split("."))
++              except ValueError:
++                  return (-1,)  # unparseable pin counts as older: bump to recover
++          print("bump" if vt(sys.argv[2]) > vt(sys.argv[1]) else "same")
++          ' "$pinned" "$latest")"
++          echo "pinned=$pinned latest=$latest verdict=$verdict"
++          {
++            echo "## ccusage pin check"
++            echo "- pinned on main: \`$pinned\`"
++            echo "- npm latest: \`$latest\`"
++            echo "- verdict: $verdict"
++          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
++          echo "latest=$latest" >> "$GITHUB_OUTPUT"
++          if [ "$verdict" = bump ]; then
++            echo "bump=true" >> "$GITHUB_OUTPUT"
++          else
++            echo "bump=false" >> "$GITHUB_OUTPUT"
++          fi
++
++      - name: Commit the bump
++        if: steps.check.outputs.bump == 'true'
++        env:
++          LATEST: ${{ steps.check.outputs.latest }}
++        run: |
++          set -euo pipefail
++          echo "$LATEST" > CCUSAGE_VERSION
++          git config user.name  "github-actions[bot]"
++          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
++          git add CCUSAGE_VERSION
++          git commit -m "chore(deps): update dependency ccusage to v$LATEST"
++
++      - name: Push the bump to main
++        id: push
++        if: steps.check.outputs.bump == 'true'
++        run: |
++          set -euo pipefail
++          if git push origin HEAD:main; then
++            echo "pushed=true" >> "$GITHUB_OUTPUT"
++            exit 0
++          fi
++          # Refused (main moved under us, or the push is not allowed).
++          # Rebase the one-line bump and retry once; anything still failing
++          # falls through to the PR fallback.
++          git fetch origin main
++          if git rebase origin/main; then
++            if git push origin HEAD:main; then
++              echo "pushed=true" >> "$GITHUB_OUTPUT"
++              exit 0
++            fi
++          else
++            git rebase --abort
++          fi
++          echo "pushed=false" >> "$GITHUB_OUTPUT"
++
++      - name: Install gh CLI (fallback only)
++        if: steps.check.outputs.bump == 'true' && steps.push.outputs.pushed != 'true'
++        # The ARC runner image ships without the GitHub CLI.
++        run: |
++          set -euo pipefail
++          if command -v gh >/dev/null 2>&1; then exit 0; fi
++          GH_VERSION="2.103.3"
++          curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/gh.tar.gz \
++            "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz"
++          tar -xzf /tmp/gh.tar.gz -C /tmp
++          mkdir -p "$HOME/.local/bin"
++          mv "/tmp/gh_${GH_VERSION}_linux_amd64/bin/gh" "$HOME/.local/bin/gh"
++          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
++
++      - name: Open a PR when the direct push was refused
++        if: steps.check.outputs.bump == 'true' && steps.push.outputs.pushed != 'true'
++        env:
++          GH_TOKEN: ${{ github.token }}
++          LATEST: ${{ steps.check.outputs.latest }}
++        run: |
++          set -euo pipefail
++          branch="chore/ccusage-$LATEST"
++          git fetch origin main
++          # Re-do the bump on top of current main: the earlier commit may sit
++          # on a stale base (the rebase in the push step aborted on conflict).
++          git checkout -B "$branch" origin/main
++          echo "$LATEST" > CCUSAGE_VERSION
++          git config user.name  "github-actions[bot]"
++          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
++          git add CCUSAGE_VERSION
++          git commit -m "chore(deps): update dependency ccusage to v$LATEST"
++          git push -f origin "$branch"
++          if gh pr create --repo "$GITHUB_REPOSITORY" \
++               --head "$branch" --base main \
++               --title "chore(deps): update dependency ccusage to v$LATEST" \
++               --body "Hourly ccusage check found npm \`latest\` at v$LATEST and could not push the bump to main directly (branch protection). This PR was created with GITHUB_TOKEN, so CI does not run on it: merge by hand, or wait for Renovate's parallel bump PR, which runs CI normally and triggers auto-release on merge." \
++               2>/dev/null || gh pr view --repo "$GITHUB_REPOSITORY" "$branch" >/dev/null 2>&1; then
++            echo "PR for ccusage v$LATEST is open: https://github.com/$GITHUB_REPOSITORY/pull/$(gh pr view --repo "$GITHUB_REPOSITORY" "$branch" --json number --jq .number)"
++          else
++            echo "::warning::could not open or find a PR for ccusage v$LATEST"
++          fi
++
++      # Runs on every successful pass, bump or not: releases whatever main
++      # holds when the newest tag does not already ship it. This is what makes
++      # the loop self-healing — a bump that landed but whose release failed is
++      # retried here every hour. When Renovate's merge triggered auto-release
++      # normally, the tag's pin already matches main's and this is a no-op.
++      - name: Ensure main's pin is released
++        env:
++          GITHUB_TOKEN: ${{ github.token }}
++        run: |
++          set -euo pipefail
++          # Read main's pin from origin/main, never the working tree: after the
++          # fallback PR the tree sits on the fallback branch, which already
++          # holds the new pin that main does not have yet.
++          main_pin="$(git show origin/main:CCUSAGE_VERSION | tr -d '\n')"
++          newest="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -1)"
++          released_pin=""
++          if [ -n "$newest" ]; then
++            released_pin="$(git show "$newest:CCUSAGE_VERSION" 2>/dev/null | tr -d '\n' || true)"
++          fi
++          state="$(python3 -c '
++          import sys
++          def vt(v):
++              try:
++                  return tuple(int(p) for p in v.split("."))
++              except ValueError:
++                  return (-1,)  # a missing/unparseable tag pin counts as old
++          # "behind" = main holds a pin newer than the newest release ships:
++          # an unreleased bump, dispatch. Equal or older needs no release here.
++          print("behind" if vt(sys.argv[2]) > vt(sys.argv[1]) else "current")
++          ' "${released_pin:-}" "$main_pin")"
++          if [ "$state" = current ]; then
++            echo "newest tag ${newest:-<none>} already ships ccusage $main_pin or newer — nothing to release"
++            echo "- release state: newest tag \`${newest:-none}\` ships ccusage \`${released_pin:-nothing}\`, main ships \`$main_pin\` → nothing to release" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
++            exit 0
++          fi
++          echo "main ships ccusage $main_pin but newest tag ${newest:-<none>} ships '${released_pin:-nothing}' — dispatching auto-release"
++          echo "- release state: main ships ccusage \`$main_pin\`, newest tag \`${newest:-none}\` ships \`${released_pin:-nothing}\` → dispatched auto-release" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
++          curl -fsSL --retry 5 --retry-delay 10 \
++            -X POST \
++            -H "Accept: application/vnd.github+json" \
++            -H "Authorization: Bearer $GITHUB_TOKEN" \
++            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/auto-release.yml/dispatches" \
++            -d '{"ref":"main"}'
+diff --git a/AGENTS.md b/AGENTS.md
+index 528eb08..cd4f747 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -89,7 +89,10 @@ When in doubt, ask before adding a new top-level directory.
+ 
+ Same posture as `flux-home`: never push directly to `main`, always open a PR.
+ Bot/maintenance commits to `main` are allowed only for the initial scaffold
+-and version bumps; everything else goes through review.
++and version bumps; everything else goes through review. The automation relies
++on exactly that allowance: `.github/workflows/check-ccusage.yml` commits the
++one-line `CCUSAGE_VERSION` bump to main (with a PR fallback), and
++`auto-release.yml` pushes release tags.
+ 
+ ## Testing
+ 
+diff --git a/CCUSAGE_VERSION b/CCUSAGE_VERSION
+index 169053b..42ee6ac 100644
+--- a/CCUSAGE_VERSION
++++ b/CCUSAGE_VERSION
+@@ -1 +1 @@
+-20.0.49
++20.1.3
+diff --git a/README.md b/README.md
+index 7b3c07b..d1f1aea 100644
+--- a/README.md
++++ b/README.md
+@@ -7,7 +7,11 @@ spend across every machine in one dashboard.
+ 
+ ## Install
+ 
+-Each channel installs the shim and pins `ccusage`. Pick your platform:
++Each channel installs the shim and pins `ccusage`. New ccusage releases are
++picked up automatically — an hourly workflow bumps the pin and cuts the next
++`token-usage` release — so upgrading your package manager (`choco upgrade
++token-usage`, `brew upgrade`, `nix flake update`) always brings the current
++ccusage. Pick your platform:
+ 
+ **Windows (Chocolatey)** — also registers the hourly Scheduled Task:
+ 
+diff --git a/docs/design.md b/docs/design.md
+index 7c7fdb1..aced987 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -70,8 +70,26 @@ half-empty observation per day per source.
+ ## Versioning & releases
+ 
+ `CCUSAGE_VERSION` at the repo root is the single source of truth for the pinned
+-upstream ccusage version. Renovate opens a PR when a new ccusage is published.
+-Once that PR is merged, `.github/workflows/auto-release.yml` pushes the next patch tag
+-and runs `release.yml`, which builds the tarball, publishes the Chocolatey feed,
+-and opens the Homebrew formula PR. Other changes are still released by pushing a
+-`v*` tag by hand.
++upstream ccusage version; every channel (Chocolatey, Homebrew, Nix, both
++installers) installs exactly that version. The goal is that a ccusage release
++produces a token-usage release within the hour, with no human in the loop:
++
++- `.github/workflows/check-ccusage.yml` (primary) runs hourly. It fetches the
++  version npm's `latest` dist-tag points at and, when newer than the pin,
++  commits the bump straight to main — a bot version bump, the one class of
++  change AGENTS.md allows on main without review. Because a GITHUB_TOKEN push
++  does not trigger other workflows, it then dispatches
++  `.github/workflows/auto-release.yml` itself. The same pass re-dispatches
++  auto-release whenever main's pin is newer than the newest release tag's, so
++  a bump that landed but never got released is retried hourly until it lands.
++  If branch protection refuses the direct push, the bump falls back to a PR
++  (which cannot run CI on itself — see the workflow's degraded-mode note).
++- Renovate (renovate.json) is the independent backstop: its npm custom manager
++  opens the same bump PR, and a merged Renovate PR triggers auto-release.yml
++  through the normal push event. Whoever lands the bump first wins; the other
++  becomes a no-op.
++
++Once a bump lands on main by either route, `.github/workflows/auto-release.yml`
++pushes the next patch tag and runs `release.yml`, which builds the tarball,
++publishes the Chocolatey feed, and opens the Homebrew formula PR. Other changes
++are still released by pushing a `v*` tag by hand.
+diff --git a/docs/setup.md b/docs/setup.md
+index 4c18684..e0e43d7 100644
+--- a/docs/setup.md
++++ b/docs/setup.md
+@@ -8,7 +8,11 @@ a `.env` and start the timer.
+ ## Install
+ 
+ All channels pin the same upstream ccusage via `CCUSAGE_VERSION` at the repo
+-root (Renovate bumps it; merging the bump cuts the next release).
++root. The pin is kept current automatically: an hourly workflow
++(`check-ccusage.yml`) bumps it to npm's `latest` and cuts the next token-usage
++release the moment a new ccusage ships, so an upgrade through your package
++manager (`choco upgrade token-usage`, `brew upgrade`, `nix flake update`)
++always delivers the current ccusage.
+ 
+ ### Chocolatey (Windows)
+ 
+diff --git a/renovate.json b/renovate.json
+index 7632139..0fe96d5 100644
+--- a/renovate.json
++++ b/renovate.json
+@@ -5,7 +5,7 @@
+   ],
+   "customManagers": [
+     {
+-      "description": "Bump the upstream ccusage npm version pinned in CCUSAGE_VERSION. The same file is read by installers/windows/install.ps1, installers/ubuntu/install.sh, the Chocolatey package, the Homebrew formula and the Nix flake — one PR per upstream release fans out to all five.",
++      "description": "Bump the upstream ccusage npm version pinned in CCUSAGE_VERSION. The same file is read by installers/windows/install.ps1, installers/ubuntu/install.sh, the Chocolatey package, the Homebrew formula and the Nix flake — one PR per upstream release fans out to all five. Note: the hourly check-ccusage.yml workflow usually lands the same bump on main directly; this manager is the independent backstop.",
+       "customType": "regex",
+       "managerFilePatterns": [
+         "/^CCUSAGE_VERSION$/"

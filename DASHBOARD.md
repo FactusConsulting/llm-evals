@@ -31,7 +31,7 @@ DGX Spark playground.
 | **Qwen3.5-122B-A10B** | MoE | Q5_K_M | llama.cpp (GX10) | **98.92%** | 0/24 ✅ | **87.7%** (263/300) | 2026-06-20 | [run](results/qwen35-122b-a10b-q5km-gx10/) ᶦ |
 | **Gemma 4 31B** | dense | Q6_K | llama.cpp | **98.92%** ˢ | 0/9 ✅ ᵖ | — | 2026-05-16 | [verdict](results/gemma4-31b-q6k-turbo-128k-ai-infer2/verdict.md) |
 | **Nemotron-3-Super-120B** | dense | UD-Q5 | llama.cpp (GX10) | **98.78%** | 0/24 ✅ | 57.3% (172/300) | 2026-06-21 | [run](results/nemotron-3-super-120b-udq5-gx10/) |
-| **GLM-5.3-Flash** | MoE | UD-Q2_K_XL | llama.cpp (GX10) | **98.69%** (range 0.13 pp) | 4/36 ⚠️ ᴸ | — | 2026-09-20 | [verdict](results/glm5.3-flash-q2kxl-mtp-2x128k-gx10/verdict.md) |
+| **GLM-5.3-Flash** | MoE | UD-Q2_K_XL | llama.cpp (GX10) | **98.69%** (range 0.13 pp) | 4/36 ⚠️ ᴸ | **92.0%** (276/300) ᵇ | 2026-12-12 | [verdict](results/glm5.3-flash-q2kxl-mtp-2x128k-gx10/verdict.md) · [agentic](agentic/results/gx10-glm-5.3-flash-q2/) |
 | **Qwen3.6-35B-A3B** | MoE | Q5_K_M stock | llama.cpp (fleet) | **98.65%** ᵍ | 0/36 ✅ | 80% (8/10) | 2026-06-22 | [run](results/qwen36-35b-a3b-BF16-262k-gx10/) ᵍ |
 | **Gemma 4 26B-A4B** | MoE | Q6_K | llama.cpp | **98.56%** | 0/12 ✅ | 58.0% (174/300) | 2026-06-18 | [verdict](results/gemma4-26b-q6k-458k-turbo4-v2-ai-infer2/verdict.md) |
 | **GLM-5.3-Flash** Hetzner hosted | MoE | provider-managed | Hetzner inference API (hosted) | **98.51%** (1 run) | 2/12 ⚠️ | **88.7%** (266/300) | 2026-12-11 | [verdict](results/hetzner-glm-5.3-flash/verdict.md) |
@@ -186,8 +186,55 @@ Per token, Flash costs the same on either side; Hetzner decodes about 4× faster
 under 2% of ds4's tokens, so input price barely matters here. Not
 counted: gx10 depreciation (about 12.6 DKK per million tokens at 25,000 DKK over three
 years running around the clock, far more than its electricity) and idle power. GLM-5.3
-does not fit on one gx10, and on Hetzner it costs 6.3× Flash per token without measuring
-better. EUR→DKK at 7.46.
+does not fit on one gx10, and on Hetzner it costs 6.3× Flash per token. EUR→DKK at 7.46.
+
+### Agentic and narrow-delivery, all three
+
+| | GLM-5.3 Hetzner | GLM-5.3-Flash Hetzner | GLM-5.3-Flash Q2 gx10 ᵇ |
+|---|---|---|---|
+| Agentic (30 tasks) | 90.7% | 88.7% | **92.0%** |
+| Tier 1 / 2 / 3 | 97 / 89 / 86 | 98 / 84 / 84 | 98 / 92 / 86 |
+| Without AG21/AG27 (harness defects) | 95.0% | 92.9% | **96.4%** |
+| Narrow-delivery stories (65,536 tokens) | **5/9** | **5/9** | 4/9 |
+| Narrow-delivery exec (8 valid of 13) | **8/8** | **8/8** | 7/8 |
+
+One run each; 30 tasks and 9 stories cannot separate a 2–3 pp gap. gx10 left 3 of 9 stories
+empty at the 65,536 cap (Hetzner Flash 2) and looped on `py-edgecase-fix`. NDE1/2/8/10/13
+are invalid (the exec host lacks kustomize, kubeconform, promtool, sqlite3), and NDE9 is
+confounded: a Hetzner Flash run installed helm on the exec host, after which the chart
+renders instead of failing.
+
+ᵇ gx10 build b12410 (upstream llama.cpp), not the b11036 turboquant build of the
+knowledge run; same GGUF and chat template. Agentic and exec at 16,384 max tokens,
+temperature 0.1; server reasoning budget 65,536.
+
+### Blind A/B on the user's own tasks — GLM-5.3 vs GLM-5.3-Flash
+
+The suites above are short, closed-answer tasks where both models sit near the ceiling.
+To test the user's experience that GLM-5.3 is better, 19 real coding tasks were mined from
+the user's own pi/omp sessions (devsetup, token-usage, homelab, flux-home, saga, hotlaps)
+and replayed from the commit the accepted change was made against. Both models ran in
+`pi -p` on Hetzner (`:high` → reasoning_effort max, 65,536 tokens), same prompt, isolated
+clone, 60 min cap. Two Opus judges scored blind, A/B randomised per task.
+[Report](results/blind-ab-glm53-vs-flash/REPORT.md).
+
+| 17 tasks where both judges agree | GLM-5.3 | Flash |
+|---|---|---|
+| Judge preference | **13 wins**, 1 tie | 3 wins |
+| Sign test, wins vs losses | p = 0.021 | |
+| Score delta (0–10), mean / median | **+0.49 / +0.62** | |
+| Automatic checks passed (all 19) | 24/36 | 25/36 |
+| Cost, all 19 tasks | €37.81 | **€3.84** |
+| Wall time, all 19 tasks | 5.8 h | **4.7 h** |
+
+**GLM-5.3 is better on real work, by a small margin, at ~10× the cost.** The difference is
+in judged quality — scope, completeness, design — not in pass/fail: the automatic checks
+tie. Clearest wins: CI image-publish safety (+1.75), a Rust test race (+1.62), runner
+monitoring (+1.12). Flash won a post-quantum analysis, a .NET upgrade and S103 (where
+GLM-5.3 first answered without using its tools; rerun, still a narrow loss). One run per
+task: the direction is significant, the size is not pinned down. D290 and D496 split the
+judges and wait for the user's blind review.
+
 
 ## vLLM vs llama.cpp — same model, both engines
 

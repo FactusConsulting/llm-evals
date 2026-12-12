@@ -1,0 +1,490 @@
+diff --git a/docs/post-quantum-migration.md b/docs/post-quantum-migration.md
+new file mode 100644
+index 00000000..1bb4a08d
+--- /dev/null
++++ b/docs/post-quantum-migration.md
+@@ -0,0 +1,484 @@
++# Post-quantum encryption — estate migration plan
++
++The plan for getting every channel this estate runs onto post-quantum (PQ) key
++exchange, and for what happens to the signatures afterwards. It is written
++against the estate as of 2026-12-05; external product facts were verified
++against live vendor pages on that date (sources at the bottom), because a PQ
++plan whose version facts are six months stale is a fiction.
++
++The driver is *harvest now, decrypt later*: an adversary who records encrypted
++traffic today can decrypt it once a cryptographically-relevant quantum computer
++exists. The December 2, 2026 joint NSA/CISA/ONCD advisory accelerated the usual
++timelines, and Let's Encrypt (Dec 3, 2026) and NetBird (Dec 7, 2026) shipped
++accelerations of their own in the same week. The consequence for this estate:
++**every channel whose classical key agreement is recorded today is a channel to
++close now**, in priority order.
++
++There are two separate problems, with different urgencies:
++
++| Problem | Exposure | Deadline |
++|---|---|---|
++| **Key exchange** (SSH KEX, TLS 1.3 groups, WireGuard handshake) | Recorded *traffic* becomes readable later | Now — recordings made today are the asset at risk |
++| **Signatures** (SSH host/user keys, X.509 certificates) | *Future* forgeries, once a CRQC exists | Ecosystem-calendared (see [Phase 5](#phase-5--signatures-and-certificates-calendar-driven)); nothing to rotate earlier |
++
++No SSH key, TLS certificate, or CA is rotated anywhere in Phases 0–2. A
++recording of a classical-signed handshake does not get better or worse because
++the key that signed it was classical.
++
++## What "everywhere" means, channel by channel
++
++| Channel | What crosses it | PQ option | Estate status today | Closes at |
++|---|---|---|---|---|
++| **SSH** — Ansible, exporter, operator shells into every host | The entire secret surface: playbooks render Vault values and push them over SSH | Hybrid KEX (`mlkem768x25519-sha256`, `sntrup761x25519-sha512@openssh.com`) | Servers on Ubuntu 24.04 run OpenSSH 9.6p1, which supports the hybrid but does not offer it by default; PVE 9 nodes run OpenSSH 10.0p1, which offers it by default | Phase 0 (config), full default at Phase 2 |
++| **TLS 1.3** — nginx vhosts (`llm.lwa.dk`, `models.lwa.dk`, per-inference-host vhosts, Mainsail), Vault listener, SeaweedFS S3 `:8333`, PVE API `:8006` | Inference API keys and payloads, Grafana scrapes, Vault secret reads, OpenTofu state | `X25519MLKEM768` hybrid group | Depends entirely on the host's OpenSSL: 24.04 ships 3.0.13 (no ML-KEM, no backport exists); PVE 9 on trixie ships 3.5.10 (hybrid by default) | Phase 2 for OpenSSL 3.0 hosts; probe-and-fix for the containers |
++| **NetBird overlay** (`wt0`, kernel WireGuard) | Everything peers exchange across hosts and routed LAN segments | NetBird v0.85 ML-KEM (fills the WireGuard preshared key); WireGuard itself has PQ nothing | Agent apt repo publishes 0.85.1 for amd64/arm64/armhf, but ML-KEM is experimental and **off** by default | Phase 1 |
++| **cloudflared → Cloudflare edge** (openclaw1) | Public ingress to the gateway/webchat | `X25519MLKEM768` on the tunnel leg | Already PQ: Cloudflare reports the tunnel leg hybrid; estate pins cloudflared `2026.9.1` with no `protocol:` override (QUIC default) | Done — verify |
++| **Browser → Cloudflare-proxied hostnames** | Webchat and Access-gated endpoints | `X25519MLKEM768` visitor-to-edge | Cloudflare edge answers hybrid for proxied zones; Chromium and Firefox offer it by default, Safari's current state is checked, not assumed | Done for proxied hosts — and moot for `llm`/`models`/`ai*`, whose A-records are **unproxied LAN addresses** (see `tofu/cloudflare/records-lwa_dk.tf`), so those legs go direct to estate nginx and are covered by the TLS row instead |
++| **RKE2 cluster-internal TLS** (apiserver ↔ kubelet ↔ etcd, operator, in-cluster clients) | Cluster credentials, pod traffic, ClusterProxy sessions | Go ≥ 1.24 defaults: `X25519MLKEM768` in TLS 1.3 on both client and server | Already PQ where both ends are Go ≥ 1.24 builds: cluster runs RKE2 `v1.37.3+rke2r1`, and Kubernetes 1.37.3 is built with **Go 1.26.10** (changelog). e2e hybrid applies server↔server and server↔agent; off-cluster Go clients (kubectl, tofu, `bpg/proxmox`) share the trait since toolchains moved | Done — verify |
++| **NetBird control TLS** (management, signal, relay, reverse proxy) | Setup keys, peer wire, routed flows' control | Go ≥ 1.24 defaults | Already PQ since agent v0.60.3 (Nov 2025); the estate installs from the `stable` apt repo, so every agent is newer | Done — verify |
++| **Containers the estate pulls** (LiteLLM `ghcr.io/berriai/litellm`, Postgres, etc.) | The proxy's *outbound* TLS to inference vhosts | Whatever OpenSSL the image bundles | LiteLLM's image carries a bookworm-era OpenSSL 3.0 → its calls negotiate classical even against a hybrid server. Vendor images are the estate's slow tail; nothing can be fixed from group_vars | Tracked in Phase 3; closes when vendors rebase — accepted residual until then |
++| **ggml RPC fabric** (`10.200.0.0/30` QSFP link, `roles/llama_cpp_rpc`) | Tensor traffic between the two DGX Sparks | none — the ggml RPC protocol has no TLS and no PQ | Deliberate: the fabric is a dedicated point-to-point cable between adjacent machines, no gateway, no DNS (`tasks/fabric.yaml`). The threat this plan addresses requires a recording point; the fabric has none besides its own two endpoints | Closed by construction |
++| **Symmetric layers at rest** — LUKS, vzdump archives | Data at rest | none needed — symmetric 256-bit ciphers are not meaningfully weakened by known quantum algorithms | Already fine; this is the one class of crypto a quantum computer does not retroactively open | Nothing to do, ever |
++| **SMB3 / iSCSI to nas1** | File and block storage on the LAN | none standardized for SMB's session-key derivation; iSCSI is carried unencrypted per the estate's own design | LAN-only transports whose security rests on segment isolation (`docs/network-segmentation.md`), not on crypto — there is no recording point beyond the LAN and no standard to adopt | N/A |
++| **UniFi UDM console and IoT-segment gear** | Appliance web UIs | appliance-managed TLS, no PQ knobs exposed | Not estate-configurable beyond what `tofu/unifi` manages; segment-local | N/A |
++| **DNS** (Pi-holes, plaintext UDP) | Query names | none standardized (no PQ DNS exists) | Not a PQ gap; DNS answers carry metadata, not secrets, and cannot be "decrypted later" because they are not encrypted now | N/A |
++| **NTP** (pve1/pve2, chrony) | Time | NTS exists but solves spoofing/integrity, not HNDL | Not on the PQ list: there is no recorded secret to decrypt | N/A |
++
++## Already post-quantum with no work
++
++Verified live before being listed here; the probe commands are in
++[Verification](#verification).
++
++- **RKE2 control plane and kubelet TLS** — Kubernetes 1.37.3 built with Go
++  1.26.10; Go has preferred `X25519MLKEM768` in TLS 1.3 on client and server
++  since 1.24.
++- **NetBird control TLS** — since agent v0.60.3 (built with Go 1.24).
++- **cloudflared tunnel leg** — Cloudflare reports `X25519MLKEM768` on Tunnel;
++  estate pin `2026.9.1` is far past the feature, and `config.yml.j2` pins no
++  protocol (QUIC, which is the PQ path, is the default).
++- **PVE API `:8006`** — Proxmox VE 9 is trixie-based (OpenSSL 3.5.10), and the
++  `bpg/proxmox` provider is a Go client; both ends hybrid-capable.
++- **CronJobs in the cluster** — `host-facts-exporter` and the SeaweedFS
++  cert-sync both run from the `dhi.io/python:3.14.8-debian13` image: a Debian 13
++  userspace, so their SSH clients are OpenSSH 10.x and their OpenSSL is 3.5 —
++  hybrid defaults on both libs.
++
++## Where classical key agreement still runs
++
++That leaves four real gaps; everything else above is either done, vendor-blocked,
++or has no standard to adopt:
++
++1. **SSH to Ubuntu 24.04 servers** (every VM except the gx10 pair, which are
++   vendor-pinned but fixable the same way) — OpenSSH 9.6p1 supports the hybrid
++   `sntrup761x25519-sha512@openssh.com` but does not offer it by default.
++   → [Phase 0](#phase-0--estate-wide-hybrid-ssh-now-all-paths), no OS change needed.
++2. **The NetBird overlay** — WireGuard's handshake is Curve25519, and NetBird's
++   ML-KEM overlay is opt-in.
++   → [Phase 1](#phase-1--overlay-ml-kem-netbird-v085).
++3. **TLS terminated by estate nginx on 24.04 hosts** — OpenSSL 3.0.13, in
++   which `X25519MLKEM768` does not exist. There is no Ubuntu backport of a new
++   OpenSSL major into a released LTS, and building one from the OQS forks is
++   not a production path for this estate: no security maintenance, no vendor
++   support, and a crypto stack we would own. **This is the one gap that
++   requires an OS change to close**, and it is why a fleet move is on the plan
++   at all.
++4. **Front-of-nas1 TLS endpoints** (Vault listener, SeaweedFS S3) —
++   deployments outside this repo; probed and upgraded where needed, in the `nas`
++   repo.
++
++## The three OS paths
++
++The estate has three positions to choose between, and the PQ outcome is
++*identical* for two of them. Tables below; decision after.
++
++### Path A — stay on Ubuntu 24.04
++
++| Gains | Does not gain |
++|---|---|
++| Phase 0 SSH hybrid works on 9.6p1 today | **TLS KEX on every 24.04 host stays classical** — not configurable, not backported, not fixable from this repo |
++| Phase 1 mesh ML-KEM applies as-is (agent 0.85.1 published for every estate arch) | gx10 vhosts (below) stay classical anyway — but for every other host the "why" is our pinned OS, not the vendor |
++| Everything already listed under "Already post-quantum" keeps working | |
++| PVE 9 (trixie) and the cluster are unaffected — they are not on noble | Time-boxed: 24.04 standard security support ends **April 2029** |
++
++Path A is a holding pattern that leaves the estate's inference API keys, Vault
++lookups and agent conversations traversing channels whose KEX can be recorded.
++It is the right path for exactly one box class permanently (DGX Sparks — see
++below), and for the rest it is the bridge while Phase 2 is being rolled
++out — not a destination.
++
++### Path B — Ubuntu 26.04 LTS (recommended)
++
++Ubuntu 26.04 LTS (Resolute Raccoon, released April 2026) ships:
++
++| Package | Version | PQ consequence |
++|---|---|---|
++| OpenSSL | **3.5.5** | `X25519MLKEM768` is in the default TLS 1.3 groups list — nginx and every OpenSSL-linked server negotiate hybrid with hybrid-capable clients **with zero configuration** |
++| OpenSSH | **10.2p1** | `mlkem768x25519-sha256` is the default offered KEX; `WarnWeakCrypto` warns from the client when a session falls back |
++| nginx | 1.28 | Follows OpenSSL defaults for groups (`ssl_ecdh_curve` left at default) |
++
++The 26.04 move is an ordinary LTS→LTS hop (`do-release-upgrade`), released ~8
++months ago, past its first point release. Staged mixed-fleet operation is safe
++by construction: a hybrid server still answers classical clients and vice
++versa, so 24.04↔26.04 hosts interoperate while the rollout runs.
++
++### Path C — Debian 13 (trixie)
++
++Crypto-wise Path C buys exactly what Path B buys — trixie currently ships
++OpenSSL 3.5.10 and OpenSSH 10.0p1, same majors as 26.04. On the premise that
++started this comparison — "security packages are released faster on Debian" —
++the evidence says otherwise: both systems patch in days (noble's OpenSSL is at
++`3.0.13-0ubuntu3.19`, trixie's at `3.5.10-1~deb13u1`, both deep into
++maintenance chains; checked 2026-12-05), and **neither** pulls new crypto
++majors into a released stable — a released Debian is as frozen in 3.5.x as a
++released Ubuntu is. What actually differs:
++
++| | Debian 13 | Ubuntu 26.04 |
++|---|---|---|
++| PQ crypto base | OpenSSL 3.5.10, OpenSSH 10.0p1 | OpenSSL 3.5.5, OpenSSH 10.2p1 |
++| Conversion | **No in-place path from Ubuntu — every host is reimaged** | LTS→LTS `do-release-upgrade` for stateful hosts, rebuild for stateless |
++| Support window | ~3 y full + LTS extension | 5 y standard (+5 with Pro) |
++| Vendor ecosystems | NVIDIA ships DGX Spark support for Ubuntu only; the Raspberry Pi boxes run Raspberry Pi OS (a Debian *port* — they get trixie's crypto under either path) | DGX Spark ships an Ubuntu Pro license with 10-year support |
++| Estate tooling | Roles already declare Debian platforms (`roles/*/meta/main.yaml`), but the VM template toolchain (`tofu/modules/proxmox-ubuntu-vm`, the `ubuntu-2404` VMID block in `tofu/shared/vmids.tf`, the `ubuntu` user in `all` vars) is Ubuntu-shaped | Existing, proven |
++
++**Verdict:** Path C is a full PQ-equivalent alternative that exists and is
++documented here, chosen only if there is an operational reason to want Debian
++beyond PQ — the rewrite-every-host cost buys no additional post-quantum
++property. Path B is the plan of record. Note the estate is already multi-distro
++(the PVE nodes run Debian 13 via Proxmox VE 9, and Path B keeps that — Proxmox
++major upgrades belong to Proxmox's own track and are out of this plan's scope),
++so "one OS" is not an existing property that a Debian move would break; the
++choice is made on cost, not identity.
++
++## Decision
++
++| Question | Answer |
++|---|---|
++| Do we implement PQ now? | **Yes.** Phases 0 and 1 are independent of the OS choice and start immediately; they protect SSH and the overlay while the fleet moves. |
++| Which OS path? | **Path B (Ubuntu 26.04)** for the VM fleet, rolled out as Phase 2. Path A remains the standing state of the gx10 pair, imposed by NVIDIA. Path C rejected as equal-PQ-but-higher-cost, revisited only when an ops reason beyond PQ appears. |
++| What stays classical? | Vendor containers (until vendors rebase), the gx10 nginx legs (until a newer DGX OS exists), and every protocol with no PQ standard (none of which carry HNDL exposure). Each is named above — nothing else is silently left behind. |
++
++## Phase 0 — estate-wide hybrid SSH (now, all paths)
++
++OpenSSH has offered a hybrid KEX since 8.5; every binary the estate runs
++(bookworm 9.2p1, noble 9.6p1, trixie 10.0p1, resolute 10.2p1) supports at least
++`sntrup761x25519-sha512@openssh.com`, and the 10.x binaries prefer
++`mlkem768x25519-sha256` outright. What is missing is the *offer*: on pre-9.9
++servers the hybrid is supported but not proposed.
++
++Server side — a new drop-in from `roles/baseline/tasks/ssh-hardening.yaml`, following
++the pattern that file's existing hardening drop-ins already set (drop-in, `sshd -t`
++validation, handler flush, `sshd -T` confirmation):
++
++- New file `/etc/ssh/sshd_config.d/40-pq-kex.conf`, written **only on hosts
++  whose effective KEX list does not already start with a hybrid** (trixie/26.04
++  boxes need nothing — their default already is one, and a pinned drop-in there
++  would be a config that outlives its reason):
++  ```
++  KexAlgorithms ^sntrup761x25519-sha512@openssh.com
++  ```
++  The `^` prefix prepends to the defaults rather than replacing them, so the
++  file adds the hybrid at the head and leaves the classical fallbacks intact
++  for old clients. `ssh -Q kex` gates the task (the algorithm exists on every
++  supported version; DSM and anything older is asserted, not assumed — see
++  exceptions), `sshd -t` proves the file parses before any reload, and the
++  existing `sshd -T` confirmation is extended to assert that `kexalgorithms`
++  *begins with* the hybrid wherever the file was written.
++- The same task removes the file again where the host's own default has become
++  hybrid (post-26.04 rebuilds), so the estate never carries a pin it no longer
++  needs.
++
++Client side — negotiation happens on the *offering* side, so the hosts and
++processes that dial out need the twin `ssh_config.d` line:
++
++- The Ansible controller (WSL) is not Ansible-managed; its fix is documented
++  here instead: same line in `/etc/ssh/ssh_config.d/40-pq-kex.conf`, or upgrade
++  the distro to one whose OpenSSH ≥ 9.9 offers hybrid by default.
++- The exporter/CronJob images already run OpenSSH 10.x — client side done.
++- OpenSSH ≥ 9.9 clients (PVE nodes, trixie Pis after their own move) offer
++  hybrid by default — nothing to configure.
++
++Exceptions, stated firmly:
++
++- **nas1 (DSM)** — Synology's sshd is not apt-enabled and not Ansible-
++  configurable in the usual way; check `sshd -T | grep kexalgorithms` by hand
++  before assuming, and if DSM's build predates hybrid support, it stays an
++  exception until Synology ships one. The exporter's automated logins to it
++  will simply negotiate classical until then.
++- **SSH keys and known_hosts are untouched.** Recording risk attaches to the
++  KEX, not to the signatures; rotating ed25519 keys now buys nothing and breaks
++  the `known_hosts` discipline the inventory documents.
++
++Verification and rollback are one line each
++([commands below](#validation-commands)); dropping the file and reloading sshd
++restores the distro default, with no service restart.
++
++## Phase 1 — overlay ML-KEM (NetBird v0.85)
++
++NetBird v0.85.0 (Dec 2026, follow-up 0.85.1) adds an ML-KEM tunnel exchange:
++peers run a hybrid X25519+ML-KEM-1024 agreement through the authenticated
++Signal channel, push both secrets through HKDF-SHA256, and use the result as
++the WireGuard preshared key, rotating with the tunnel rekey (~3.2 KB on the
++wire, on the control connection, not the data path). Kernel mode — what the
++estate runs for `wt0` — keeps the exchange repeating while the tunnel is up.
++The overlay's payload cipher (ChaCha20-Poly1305) is unchanged and was never the
++problem.
++
++It is **experimental and opt-in**, with a fail-open/fail-closed choice that
++maps exactly onto a staged rollout:
++
++| Mode | Behavior | Use |
++|---|---|---|
++| Off (default) | Classical WireGuard | Estate today |
++| Permissive | Tunnel comes up classically if the PQ exchange has not completed, switches to the PQ key when it has; never blocks | The rollout mode for every host |
++| Strict | No traffic to a peer until the PQ key is in place; **blocks peers that do not run ML-KEM** | Only when every peer in a policy pair is ≥ 0.85 with ML-KEM on |
++
++Agents: the estate installs from `https://pkgs.netbird.io/debian stable main`,
++which publishes 0.85.1 for **amd64, arm64 and armhf** — the x86 VMs, the aarch64
++Sparks and the armv7 Pis are all covered; a plain package update gets every
++peer to the required floor.
++
++Role change (`roles/netbird_agent`): a `netbird_agent_pq_mlkem_mode` variable
++(`off | permissive | strict`) rendered into the existing managed-flags path —
++`tasks/flags.yaml` already runs `netbird up` with managed flags and reconnects
++only when one of them changes; `--enable-pq-mlkem` and `--pq-mlkem-strict` slot
++into that pattern unchanged. The account-wide `pqmlkemmode` floor in NetBird
++Cloud stays **unused** until the estate is strict-ready — per-peer flags keep
++the change in Ansible where the estate's NetBird objects live as code, and
++the cloud dashboard stays a read-only view per `docs/netbird/README.md`.
++
++Staged order: identical to the netbird playbook's own rollout order, which
++already encodes blast radius — minecraft-1 first, then the single-purpose VMs,
++then `ai_inference:!gb10_inference`, then the Sparks, then the Pi-holes one at
++a time, then the hypervisors with a canary, and pve1/pve2 last because the LAN
++routers reach furthest. Permissive mode is safe to apply in that whole order
++because a not-yet-converged peer simply keeps its classical tunnel.
++
++Failure modes, from the upstream docs:
++
++- A permissive peer carries on classically when the exchange has not
++  converged — watch for it with `netbird status -d` ("Quantum resistance"
++  per peer); the asymmetry — permissive degrades, strict blocks — is why
++  permissive runs first estate-wide.
++- A strict peer **exchanges nothing** with a peer that lacks ML-KEM — enable
++  strict per policy-pair only once the dashboard shows every peer in that
++  policy converged, which is exactly the moment the pve1/pve2 step above has
++  landed.
++- Admin devices (laptops, unmanaged by this repo) join from the desktop app
++  ≥ v0.85.1's settings toggle; without it they stay classical against
++  permissive peers and are refused by strict ones.
++
++## Phase 2 — fleet to Ubuntu 26.04
++
++The mechanics, host class by host class. Everything in this phase is standard
++estate operation — rebuilds, RKE2 joins, staggered Pi imaging — happening at
++26.04 instead of 24.04; no crypto configuration is involved at all (that is the
++point of Path B: the defaults do it):
++
++- **Template first.** Bake an `ubuntu-2604` template and register it in
++  `tofu/shared/vmids.tf` beside the `ubuntu-2404` block (both stay during the
++  migration; stacks move their `template_id` as each is rebuilt), with the same
++  cloud-init key plumbing from `tofu/shared`. The existing
++  `cloud-init-instance-ids.yaml` pins survive in-VM config changes, not disk
++  rebuilds: a rebuilt VM *gets new host keys*, and the re-learn procedure is the
++  one the inventory header documents (`ssh-keygen -R` / deletable
++  `~/.ansible/known_hosts`).
++- **Stateless VMs** — minecraft-1, piagent1, pentester-runner: rebuild from the
++  new template, re-run baseline, done.
++- **homek8s** — workers and control planes rebuild one at a time, rejoining via
++  `playbooks/homek8s/deploy-rke2.yaml` with the control planes in the limit
++  (the join procedure its README documents). One control plane at a time, etcd
++  quorum verified by `check-proxmox-cluster.yaml` and Flux readiness by the
++  playbook's own `verify-flux` import before the next is touched. The
++  `rke2_version` pin is untouched — RKE2 binaries are distro-neutral; the nodes
++  rejoin the same cluster. Node replacement *is* an etcd member swap on the
++  control planes; RKE2's replace-server procedure is the authority for those
++  three, and the token-rotation cautions the homek8s README already records
++  apply unchanged.
++- **openclaw1** — stateful (gateway, agent workspaces, LiteLLM state):
++  `do-release-upgrade` in place, after a vzdump, in a window — the upgrade's
++  service restarts include the openclaw gateway, which kills every active
++  agent session (AGENTS.md; not negotiable around).
++- **ai-infer1–3** — last among VMs by their own safety rules: GPU
++  passthrough, `onboot: 0`, stop the inference service before any reboot, and
++  the coordinated-reboot playbook's per-role hooks. Rebuild vs in-place is
++  decided per host by what its host_vars make reproducible; in-place is fine
++  where a rebuild would strand a GPU device handoff.
++- **Pi-holes and voron1** — Raspberry Pi OS **Trixie, 32-bit** (published;
++  verified in the imaging manifest), imaged one at a time with DNS fallback
++  to the survivor verified between; Trixie's armv7 build supports the boards
++  the estate runs (verify each Pi is ≥ Pi 3 before imaging; the two spare Pis
++  in `raspberry_pi_spares` are unmanaged and get nothing until they move into
++  a functional group). On voron1, re-run the Mainsail role and let its own
++  `nginx -t` validation confirm the site on the day: the vhost's
++  `listen 443 ssl http2` form needs nginx ≥ 1.25.1 while bookworm ships 1.22
++  (`roles/voron_mainsail/README.md`), and Trixie's nginx clears that floor.
++- **gx10-1dd1 / gx10-59c7** — nothing. See below.
++- **Proxmox nodes** — nothing. PVE 9 is already on trixie; its major upgrades
++  follow Proxmox's own published track and stay out of this plan.
++
++## Phase 3 — TLS sweep on the new fleet
++
++After Phase 2, hybrid TLS is a *property of the host*, not a configuration —
++OpenSSL 3.5 prefers `X25519MLKEM768` by default and nginx inherits it. Two
++deliberate changes remain:
++
++- **Drop TLS 1.2 from estate vhosts.** Every template pair that pins
++  `ssl_protocols TLSv1.2 TLSv1.3` — `roles/llama_cpp_systemd` and
++  `litellm_proxy` and `nginx_otel` and `voron_mainsail` templates, and
++  `vllm_docker`'s `vllm_ssl_protocols` variable — goes to `TLSv1.3` only, once
++  the client census says every estate caller is 1.3-capable (browsers,
++  Go 1.26 cluster components, trixie container images — all are; the LiteLLM
++  bookworm container is too, it just lacks the hybrid *group*, not 1.3).
++  TLS 1.2 handshakes are the downgrade path where classical KEX survives;
++  closing it is what makes "hybrid everywhere" exit-able rather than
++  best-effort. The `vllm_ssl_ciphers` lists govern TLS 1.2 only and become dead
++  config — leave or remove alongside.
++- **Record the residual vendor tail.** Vendor containers shipping pre-3.5
++  OpenSSL negotiate classical against otherwise-hybrid estate servers. The
++  registry pins (LiteLLM et al.) are renovate-managed; when upstream rebases,
++  the hybrid arrives with the image. Until then the exposure is the container's
++  own outbound legs and is accepted with eyes open.
++
++## Phase 4 — the gx10 exception (DGX Spark)
++
++The two Sparks run DGX OS, which is **Ubuntu-based and vendor-pinned**: NVIDIA
++distributes and updates it through the DGX Dashboard and documents a 10-year
++Ubuntu Pro support license for the 24.04 base. No NVIDIA-supported path to a
++newer Ubuntu exists, and inventing one (`do-release-upgrade` on a DGX Spark)
++puts the CUDA factory install out of vendor contract for zero estate-controlled
++gain. They therefore stay on Path A permanently, and only until NVIDIA ships a
++newer DGX OS major:
++
++| Leg on the Sparks | Phase | Status |
++|---|---|---|
++| SSH (Ansible, exporter) | 0 | Hybrid via config pin — 9.6p1 supports it |
++| NetBird overlay | 1 | Full ML-KEM agent available (arm64 0.85.1) |
++| nginx TLS `gx10-*.lwa.dk` | — | **Classical KEX remains** (OpenSSL 3.0.13): agent conversations and API bodies in transit on the server LAN rely on switch/LAN integrity |
++
++That last row is the single recorded residual risk in this plan, stated as
++such. If the threat assessment of LAN traffic changes before NVIDIA moves, the
++on-the-shelf mitigation is to stop serving the RPC-joined roles' models on
++their public vhosts and answer them over the overlay instead (mesh address,
++HTTP inside the ML-KEM-protected tunnel, existing API-key auth as the
++application layer) — that re-routes the served-models export and the health
++probes and is a decision to take if needed, not a default.
++
++## Phase 5 — signatures and certificates (calendar-driven)
++
++Nothing below requires action before its date; all of it is *already decided
++by external ecosystems*, which is why it is last:
++
++| Item | External status (checked 2026-12-05) | Estate action |
++|---|---|---|
++| ACME key strength | Let's Encrypt recommends ECDSA-384 (and RSA-3072) for end-entity certs | Bump `acme_certificate_key_length` from `ec-256` to `ec-384` — one line in `roles/acme_certificate/defaults`. acme.sh re-issues with the key type a certificate's config already stores, so existing certs keep `ec-256` until re-issued: drive the change per host with `acme_certificate_force_issue`, the role's existing switch, rather than waiting for expiry — safe any time before the Feb 2027 milestone |
++| PQ end-entity certs | Let's Encrypt is building **Merkle Tree Certificates** with ML-DSA, aiming GA **early Feb 2027**; Chrome's quantum-resistant root program (CQRS) launches **Q3 2027** (phases: bootstrapping Q1 2027), and Chrome already accepts ML-DSA in *private* PKI since v150. Traditional X.509 chains are not the public direction — MTCs are | Wait for acme.sh to gain MTC/profile support (pin is renovate-managed), then adopt on its normal cadence; no estate PKI of its own exists to convert |
++| SSH signature algorithms | OpenSSH 10.6 enables `ssh-mldsa44-ed25519` hybrid CA signatures; distributions pick it up in their own time | None — the estate uses SSH **keys, not certificates** (no SSH CA exists), so ML-DSA SSH certs are not applicable until an SSH CA is adopted, which nothing currently plans |
++| Vault PKI/transit ML-DSA | Vault 2.2.0 (2026-10-15) added ML-DSA to the PKI engine; transit ML-DSA/SLH-DSA are **Enterprise-only**; no ML-KEM knob is documented for the listener | None for signatures — the estate uses Vault for KV only. For the *listener* TLS KEX (which is Phase-relevant, not calendar), see the nas1 probes below |
++
++## Verification
++
++Gate per phase; all commands run from the estate's own networks, none contact
++anything beyond what the operator owns. Each asserts a named fact — a mere
++"connection succeeded" tells nothing, the **negotiated group/KEX** is the fact.
++
++### Validation commands
++
++```bash
++# SSH — the negotiated KEX is printed by a verbose probe; look for:
++#   kex: algorithm: sntrup761x25519-sha512@openssh.com   (pre-10.x server)
++#   kex: algorithm: mlkem768x25519-sha256                 (10.x server)
++ssh -vv <host> exit 2>&1 | grep 'kex: algorithm'
++
++# sshd — what the server resolves after Phase 0's drop-in:
++# first word of kexalgorithms must be a hybrid on pinned hosts
++sshd -T | grep kexalgorithms        # run on the host, as root
++
++# TLS — negotiated group on an estate vhost (OpenSSL ≥ 3.2 client needed;
++# run from a trixie PVE node or the exporter image, not from a noble VM):
++openssl s_client -connect llm.lwa.dk:443 -brief -groups X25519MLKEM768 </dev/null
++# what "Concise TLS handshake" must print: Negotiated TLS1.3 group: X25519MLKEM768
++# the same probe, with the server behind it, against:
++#   models.lwa.dk, ai1–ai3.lwa.dk, gx10-*.lwa.dk (expected classical pre-Phase-2)
++#   vault.factus.dk and seaweedfs.lwa.dk:8333 (fronts on nas1 — see below)
++#   a pve node's :8006 (expected hybrid on PVE 9's OpenSSL 3.5)
++
++# Mesh — per-peer PQ state (and why, when false):
++netbird status -d | grep -A1 'Quantum resistance'
++netbird status                        # the mechanism line: "ML-KEM permissive/strict"
++
++# cloudflared — the tunnel leg's PQ is a property of the binary+edge pair,
++# documented by Cloudflare (sources); confirm the estate's pin is current:
++cloudflared --version                   # on openclaw1; estate pin is 2026.9.1
++```
++
++### The nas1 fronts (Vault, SeaweedFS) — probe, then upgrade there
++
++`vault.factus.dk` is a CNAME to `factus.synology.me` (DNS managed in
++`tofu/cloudflare/records-factus_dk.tf`, unproxied) and SeaweedFS's S3 listener
++answers on the same perimeter; both deployments live outside this repo. Their
++TLS stacks are Go- and image-respectively, so their status is **empirical,
++not assumed**: run the `s_client` probes above. If a probe negotiates classical:
++
++- **Vault**: its listener is Go's crypto/tls — hybrid arrives with builds on
++  Go ≥ 1.24, i.e. with a current Vault release (2.x). Upgrading the container
++  in the `nas` repo and re-probing is the whole fix. HashiCorp documents no
++  listener-side ML-KEM knob, and none is needed on a current build.
++- **SeaweedFS**: same reasoning, current image, same repo.
++
++Both legs carry every secret in the estate (Vault reads during play runs; the
++OpenTofu state in S3), so they sit at the top of the not-this-repo follow-ups.
++
++### What "done" looks like
++
++- Every estate-initiated SSH session logs `kex: algorithm:` with a hybrid
++  (pre-10.x) or `mlkem768x25519-sha256` (10.x) — the `ssh -vv` grep finds no
++  classical-only session to any managed host.
++- Every `openssl s_client -groups X25519MLKEM768` probe against an estate TLS
++  listener (except the recorded gx10 and vendor-container residuals) prints
++  `Negotiated TLS1.3 group: X25519MLKEM768`.
++- `netbird status -d` reports `Quantum resistance: true` for every peer pair
++  the policies connect, mechanism `ML-KEM`, mode `strict` once the estate-wide
++  flip lands.
++- The Fleet's SSH servers all have a hybrid first in `sshd -T kexalgorithms`,
++  and no estate nginx template still advertises TLSv1.2.
++
++## Sources (all checked 2026-12-05)
++
++Primaries in bold; the rest confirm the same facts from a second angle.
++
++Product/track pages were read live; package versions were read from the
++distribution metadata itself, not from third-party summaries.
++
++- **NetBird ML-KEM — modes, env vars, flags** — docs.netbird.io/client/post-quantum-key-exchange
++  (read 2026-12-05); mechanism and release facts —
++  netbird.io/knowledge-hub/post-quantum-key-exchange-ml-kem (v0.85.0 shipped
++  2026-12-07 per its update note); **agent availability per arch** read from
++  pkgs.netbird.io/debian `stable` Packages indexes for amd64/arm64/armhf
++  (0.85.1 present in each).
++- **OpenSSH upstream** — openssh.com/releasenotes.html (10.6p2 of 2026-11-05;
++  `ssh-mldsa44-ed25519` CA signature enablement) and openssh.com/pq.html
++  (default hybrid KEX by version; `WarnWeakCrypto`).
++- **Ubuntu** — ubuntu.com/blog/ubuntu-26-04-lts-security-updates (26.04:
++  OpenSSH 10.2 with `mlkem768x25519-sha256` default, nginx 1.28); **package
++  versions** read from launchpad.net/ubuntu/+source/openssl and /+source/openssh
++  (resolute 3.5.5 / 10.2p1; noble 3.0.13 / 9.6p1).
++- **Debian** — packages.debian.org/trixie: OpenSSL 3.5.10, OpenSSH 10.0p1
++  (`1:10.0p1-7` + deb13u4, from sources.debian.org).
++- **Kubernetes** — kubernetes CHANGELOG-1.37.md at tag v1.37.3: "Kubernetes is
++  now built with Go 1.26.10".
++- **Cloudflare** — developers.cloudflare.com/ssl/post-quantum-cryptography/
++  pqc-cloudflare-products (Tunnel leg `X25519MLKEM768` ✅; visitor-to-edge ✅;
++  full-suite 2027 target).
++- **Let's Encrypt** — letsencrypt.org/2026/12/03/crypto-algorithms.html (MTC/
++  ML-DSA aiming GA early Feb 2027; ECDSA-384 and RSA-3072 recommendations).
++- **Chrome quantum root program** — googlechrome.github.io/chromerootprogram/
++  cqrp/faq/ (ML-DSA in private PKI since Chrome 150; CQRS Phase 3 target Q3
++  2027).
++- **HashiCorp Vault PQ status** — vault 2.2.0 release notes and API docs as
++  audited by deployopen.com's Vault PQ support status page (listener: no
++  documented ML-KEM knob; PKI ML-DSA from 2.2.0; transit PQ is Enterprise).
++- **NVIDIA DGX Spark** — docs.nvidia.com/dgx/dgx-spark/os-and-component-update.html
++  (DGX OS is Ubuntu-based, DGX Dashboard update path, 10-year Ubuntu Pro OS
++  support).
++- **Raspberry Pi OS Trixie** — imaging manifest at
++  downloads.raspberrypi.com (32-bit Trixie Lite/Full published).

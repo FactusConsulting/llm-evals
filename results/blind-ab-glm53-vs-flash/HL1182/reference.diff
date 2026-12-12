@@ -1,0 +1,134 @@
+diff --git a/.github/workflows/release-component.yaml b/.github/workflows/release-component.yaml
+index 293fc935..6fad5c56 100644
+--- a/.github/workflows/release-component.yaml
++++ b/.github/workflows/release-component.yaml
+@@ -119,6 +119,20 @@ jobs:
+     permissions:
+       contents: read
+       packages: write
++    # The build pushes a CANDIDATE tag only. The release tags (`:<version>`,
++    # `:git-<hash>`) are written by `publish-image`, after test-container and
++    # security-scan have passed, onto the very digest built here. Before this,
++    # the build pushed `:<version>` straight away, so an image that failed the
++    # scan was still in the registry under its release tag, and Flux's test
++    # policy deployed it: ui:0.9.2-rc.1 with CVE-2026-107494 reached the
++    # hotlaps-test promotion PR on 2026-12-09.
++    #
++    # `candidate-<version>-run<id>-<attempt>` matches no Flux ImagePolicy: dev
++    # wants a `-pr.N`/`-main.N` suffix, test and prod a bare SemVer (flux-home
++    # applications/hotlaps-*/app/image-policies.yaml). Keep it that way.
++    outputs:
++      candidate: ${{ steps.candidate.outputs.tag }}
++      digest: ${{ steps.build.outputs.digest }}
+     # KNOWN, ACCEPTED RACE (#818): `cache-to: ...:cache-shared,mode=max` below
+     # writes the same registry tag that warm-caches.yaml writes for this service,
+     # and nothing serialises the two.
+@@ -186,7 +200,11 @@ jobs:
+             echo "workflow-url=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+           } >> "$GITHUB_OUTPUT"
+ 
+-      - name: Build and push ${{ needs.setup.outputs.name }}
++      - name: Candidate tag
++        id: candidate
++        run: echo "tag=candidate-${{ needs.setup.outputs.version }}-run${{ github.run_id }}-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
++
++      - name: Build and push ${{ needs.setup.outputs.name }} (candidate only)
+         id: build
+         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+         with:
+@@ -198,8 +216,7 @@ jobs:
+           provenance: mode=max
+           sbom: true
+           tags: |
+-            nexuscr.factus.dk/hotlaps/${{ needs.setup.outputs.image }}:${{ needs.setup.outputs.version }}
+-            nexuscr.factus.dk/hotlaps/${{ needs.setup.outputs.image }}:git-${{ steps.build-metadata.outputs.git-hash }}
++            nexuscr.factus.dk/hotlaps/${{ needs.setup.outputs.image }}:${{ steps.candidate.outputs.tag }}
+           build-args: |
+             BUILDKIT_INLINE_CACHE=1
+             VERSION=${{ needs.setup.outputs.version }}
+@@ -249,8 +266,8 @@ jobs:
+ 
+       - name: Inspect container labels
+         run: |
+-          docker pull nexuscr.factus.dk/hotlaps/${{ needs.setup.outputs.image }}:${{ needs.setup.outputs.version }}
+-          docker inspect nexuscr.factus.dk/hotlaps/${{ needs.setup.outputs.image }}:${{ needs.setup.outputs.version }} \
++          docker pull nexuscr.factus.dk/hotlaps/${{ needs.setup.outputs.image }}:${{ steps.candidate.outputs.tag }}
++          docker inspect nexuscr.factus.dk/hotlaps/${{ needs.setup.outputs.image }}:${{ steps.candidate.outputs.tag }} \
+             --format='{{range $key, $value := .Config.Labels}}{{printf "%-50s %s\n" $key $value}}{{end}}' | sort
+ 
+   test-container:
+@@ -281,7 +298,7 @@ jobs:
+       - name: Test ${{ needs.setup.outputs.image }} container
+         run: |
+           export REGISTRY=nexuscr.factus.dk
+-          ./.github/scripts/release/test-container.sh ${{ needs.setup.outputs.image }} ${{ needs.setup.outputs.version }}
++          ./.github/scripts/release/test-container.sh ${{ needs.setup.outputs.image }} ${{ needs.build.outputs.candidate }}
+ 
+   security-scan:
+     needs: [setup, build, test-container]
+@@ -297,7 +314,7 @@ jobs:
+       - name: Security scan ${{ needs.setup.outputs.name }}
+         uses: ./.github/actions/security-scan
+         with:
+-          image: hotlaps/${{ needs.setup.outputs.image }}:${{ needs.setup.outputs.version }}
++          image: hotlaps/${{ needs.setup.outputs.image }}:${{ needs.build.outputs.candidate }}
+           registry: ${{ vars.NEXUSCR_REGISTRY }}
+           registry-username: ${{ vars.NEXUSCR_REGISTRY_USER }}
+           registry-password: ${{ secrets.NEXUSCR_REGISTRY_PW }}
+@@ -338,9 +355,55 @@ jobs:
+           warn-on: 'NONE'
+           format: 'sarif'
+ 
+-  release:
++  # The only place a release tag is written. Runs after both gates, and copies
++  # the manifest of the digest that was built, tested and scanned to the
++  # release tags. No rebuild, so nothing unscanned can slip in, and the
++  # provenance and SBOM attestations travel with the index.
++  publish-image:
+     needs: [setup, build, test-container, security-scan]
+     runs-on: arc-runner-hotlaps
++    permissions:
++      contents: read
++      packages: write
++    steps:
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
++        with:
++          ref: ${{ needs.setup.outputs.tag }}
++
++      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
++        with:
++          driver-opts: |
++            image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
++
++      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
++        with:
++          registry: ${{ vars.NEXUSCR_REGISTRY }}
++          username: ${{ vars.NEXUSCR_REGISTRY_USER }}
++          password: ${{ secrets.NEXUSCR_REGISTRY_PW }}
++
++      - name: Promote the scanned digest to the release tags
++        env:
++          REPO: nexuscr.factus.dk/hotlaps/${{ needs.setup.outputs.image }}
++          DIGEST: ${{ needs.build.outputs.digest }}
++          VERSION: ${{ needs.setup.outputs.version }}
++        run: |
++          set -euo pipefail
++          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "::error::No build digest to promote ('$DIGEST')"; exit 1; }
++          GIT_HASH=$(git rev-parse --short HEAD)
++          docker buildx imagetools create \
++            --tag "$REPO:$VERSION" \
++            --tag "$REPO:git-$GIT_HASH" \
++            "$REPO@$DIGEST"
++          # Prove what the release tag now points at.
++          for t in "$VERSION" "git-$GIT_HASH"; do
++            got=$(docker buildx imagetools inspect "$REPO:$t" --format '{{json .Manifest.Digest}}' | tr -d '"')
++            [ "$got" = "$DIGEST" ] || { echo "::error::$REPO:$t is $got, expected $DIGEST"; exit 1; }
++            echo "✅ $REPO:$t -> $got"
++          done
++
++  release:
++    needs: [setup, build, test-container, security-scan, publish-image]
++    runs-on: arc-runner-hotlaps
+     permissions:
+       contents: write
+     steps:

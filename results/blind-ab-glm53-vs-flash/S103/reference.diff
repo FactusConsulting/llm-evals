@@ -1,0 +1,806 @@
+diff --git a/scripts/check_docs.py b/scripts/check_docs.py
+index dc173a5..ea2f7f7 100755
+--- a/scripts/check_docs.py
++++ b/scripts/check_docs.py
+@@ -172,6 +172,7 @@ ENV_VAR_ALLOWLIST = {
+     "SAGA_SCHEMA_VERSION",  # documented forward-compat override, read via os.environ pattern in version.py
+     "SAGA_HOSTNAME",  # Caddy/compose-only (compose/docker-compose.yml, compose/caddy/Caddyfile) — not read by Python code
+     "SAGA_EMBEDDING_API_KEY",  # declared as `api_key_env` in config/embeddings.yaml and read dynamically via `os.environ[descriptor.api_key_env]` (src/saga/policy/embedding.py) — never appears as a literal string in src/
++    "SAGA_OPENROUTER_API_KEY",  # declared as `upstream.api_key_env` on raw bots (deploy/k8s/config/bots/raw-*.yaml) and read via `os.environ[bot.upstream.api_key_env]` (src/saga/gateway/routes/chat.py)
+ }
+ 
+ 
+diff --git a/src/saga/config/__init__.py b/src/saga/config/__init__.py
+index d58b6b8..373f5f3 100644
+--- a/src/saga/config/__init__.py
++++ b/src/saga/config/__init__.py
+@@ -15,6 +15,7 @@ from saga.config.models import (
+     BotConfig,
+     BotFeatures,
+     BotRetrieval,
++    BotUpstream,
+     CollectionConfig,
+     EmbeddingDescriptor,
+     GuardrailsRef,
+@@ -31,6 +32,7 @@ __all__ = [
+     "BotConfig",
+     "BotFeatures",
+     "BotRetrieval",
++    "BotUpstream",
+     "CollectionConfig",
+     "ConfigError",
+     "ConfigRegistry",
+diff --git a/src/saga/config/models.py b/src/saga/config/models.py
+index e6e192f..c6f4aee 100644
+--- a/src/saga/config/models.py
++++ b/src/saga/config/models.py
+@@ -208,6 +208,28 @@ class BotAccess(BaseModel):
+         return False
+ 
+ 
++class BotUpstream(BaseModel):
++    """A raw bot's answer model, instead of the gateway-wide main upstream.
++
++    Any OpenAI-compatible endpoint (e.g. OpenRouter). The key is read from the
++    environment variable named by ``api_key_env`` -- never from YAML -- the
++    same convention as :class:`EmbeddingDescriptor`.
++
++    Raw bots only: a raw turn makes exactly one model call, so nothing else
++    (aux rewrite/decompose, vision summary) has to follow it. The NeMo judge
++    stays on its own model. The gateway-wide llama.cpp knobs
++    (``SAGA_MAIN_THINKING``, ``SAGA_MAIN_DRY_MULTIPLIER``, ``SAGA_UPSTREAM_API``)
++    do not apply: they are tuned for the fleet, not for an arbitrary provider.
++    """
++
++    model_config = ConfigDict(extra="forbid", frozen=True)
++
++    base_url: str
++    model: str
++    api_key_env: str
++    api: Literal["chat", "responses"] = "chat"
++
++
+ class BotConfig(BaseModel):
+     """A single bot definition (one file under config/bots/)."""
+ 
+@@ -216,13 +238,44 @@ class BotConfig(BaseModel):
+     id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]*$")
+     name: str
+     description: str
+-    collection: str  # references a CollectionConfig by name
++    # rag: retrieval + persona prompt + citations (every bot until now).
++    # raw: the user's messages go to the model as-is -- no retrieval, no
++    # system prompt, no Kilder/citation handling. The safety boundary is
++    # unchanged: access, B4 input cap, PII, NeMo input/output rails, audit.
++    pipeline: Literal["rag", "raw"] = "rag"
++    collection: str | None = None  # references a CollectionConfig by name
+     # Relative path to the prompt file. Existence is NOT checked here — the
+     # gateway (WP3) validates it at startup, and prompts are owned by another
+     # WP. We only record the path as declared.
+-    prompt: str
++    prompt: str | None = None
++    upstream: BotUpstream | None = None
+     guardrails: GuardrailsRef = Field(default_factory=GuardrailsRef)
+     features: BotFeatures = Field(default_factory=BotFeatures)
+     retrieval: BotRetrieval = Field(default_factory=BotRetrieval)
+     # Optional role-based access (#5). Default = open (backward-compatible).
+     access: BotAccess = Field(default_factory=BotAccess)
++
++    @model_validator(mode="after")
++    def _validate_pipeline(self) -> BotConfig:
++        if self.pipeline == "rag":
++            missing = [f for f in ("collection", "prompt") if getattr(self, f) is None]
++            if missing:
++                raise ValueError(
++                    f"bot '{self.id}': pipeline 'rag' requires {', '.join(missing)}"
++                )
++            if self.upstream is not None:
++                raise ValueError(
++                    f"bot '{self.id}': upstream is only supported on pipeline 'raw'"
++                )
++        else:
++            # Declared-but-ignored retrieval config would read as if it applied.
++            stray = [f for f in ("collection", "prompt") if getattr(self, f) is not None]
++            if stray:
++                raise ValueError(
++                    f"bot '{self.id}': pipeline 'raw' does not use {', '.join(stray)}"
++                )
++            if self.upstream is None:
++                # Raw prompting exists to reach a model other than the fleet's
++                # RAG answer model; without one it is a misconfiguration.
++                raise ValueError(f"bot '{self.id}': pipeline 'raw' requires an upstream")
++        return self
+diff --git a/src/saga/config/registry.py b/src/saga/config/registry.py
+index b06d55a..f12394a 100644
+--- a/src/saga/config/registry.py
++++ b/src/saga/config/registry.py
+@@ -102,12 +102,13 @@ class ConfigRegistry:
+                     f"'{coll.embedding}' (known: {known})"
+                 )
+ 
+-        # Every bot must reference a known collection, and carry a sane
+-        # guardrails profile slug. (The prompt path is intentionally NOT
+-        # checked for existence — prompts are owned by another WP and the
+-        # gateway validates them at startup.)
++        # Every RAG bot must reference a known collection (raw bots have none;
++        # BotConfig enforces that), and every bot carries a sane guardrails
++        # profile slug. (The prompt path is intentionally NOT checked for
++        # existence — prompts are owned by another WP and the gateway
++        # validates them at startup.)
+         for bot in bots.values():
+-            if bot.collection not in collections:
++            if bot.collection is not None and bot.collection not in collections:
+                 known = ", ".join(sorted(collections)) or "<none>"
+                 raise ConfigError(
+                     f"bot '{bot.id}' references unknown collection "
+diff --git a/src/saga/gateway/app.py b/src/saga/gateway/app.py
+index f43ac34..bd88f82 100644
+--- a/src/saga/gateway/app.py
++++ b/src/saga/gateway/app.py
+@@ -9,6 +9,7 @@ prompt template exists and renders — failing fast with a clear error rather th
+ from __future__ import annotations
+ 
+ import logging
++import os
+ from contextlib import asynccontextmanager
+ 
+ from fastapi import Depends, FastAPI
+@@ -38,7 +39,8 @@ logger = logging.getLogger(__name__)
+ 
+ 
+ def _validate_startup() -> None:
+-    """Load the registry and render every bot's prompt template once.
++    """Load the registry, render every bot's prompt template once, and check
++    that every bot with its own upstream has its API key in the environment.
+ 
+     Raises RuntimeError with a clear message on the first failure so a
+     misconfigured deployment dies at boot, not mid-request.
+@@ -54,6 +56,10 @@ def _validate_startup() -> None:
+ 
+     for bot in bots:
+         validate_bot_prompt(bot)  # raises RuntimeError with context on failure
++        if bot.upstream and not os.environ.get(bot.upstream.api_key_env):
++            raise RuntimeError(
++                f"bot '{bot.id}': upstream key env {bot.upstream.api_key_env} is unset"
++            )
+ 
+     # Every bounded metric series at 0 from boot, so a quiet gateway still
+     # exports saga_* series rather than bare HELP/TYPE lines (GitHub #71).
+diff --git a/src/saga/gateway/prompts.py b/src/saga/gateway/prompts.py
+index 8a801fd..ca78aa2 100644
+--- a/src/saga/gateway/prompts.py
++++ b/src/saga/gateway/prompts.py
+@@ -119,8 +119,11 @@ def validate_bot_prompt(bot: BotConfig) -> None:
+     """Fail fast if ``bot``'s template is missing or does not render.
+ 
+     Exercises both branches (with and without sources) so a template that only
+-    breaks on the no-results path is still caught at startup.
++    breaks on the no-results path is still caught at startup. Raw bots have no
++    template, so there is nothing to render.
+     """
++    if bot.pipeline == "raw":
++        return
+     probe_sources = [
+         {
+             "title": "Prøvedokument",
+diff --git a/src/saga/gateway/routes/chat.py b/src/saga/gateway/routes/chat.py
+index ad0b4f7..b4698d8 100644
+--- a/src/saga/gateway/routes/chat.py
++++ b/src/saga/gateway/routes/chat.py
+@@ -20,6 +20,7 @@ from __future__ import annotations
+ 
+ import json
+ import logging
++import os
+ import re
+ import time
+ from collections.abc import Callable
+@@ -270,11 +271,13 @@ async def run_turn(
+     on_stage: Callable[[str], None] | None = None,
+     strict_citations: bool = False,
+ ) -> TurnResult:
+-    """The RAG pipeline for one turn, shared by every answering route.
++    """The pipeline for one turn, shared by every answering route.
+ 
+     B4 cap, PII, guardrails, query expansion, retrieval, the main call, C4/D2,
+     output rails and PII — and exactly one outcome metric + audit row at the
+-    terminal point. Access is checked by the caller first.
++    terminal point. Access is checked by the caller first. A raw bot skips
++    expansion, retrieval and C4/D2 and calls its own upstream with the
++    client's messages; everything else is identical.
+ 
+     ``passthrough`` is the client's upstream body (tool keys already stripped).
+     ``strict_citations`` (``/v1/answer``) additionally hedges a footer-bearing
+@@ -328,7 +331,6 @@ async def run_turn(
+     # available we store NOTHING rather than something unredacted — all other
+     # audit metadata (bot, outcome, citations, identity, latency) is unaffected.
+     audit.question = pii_redact(text_query).text if redaction_available() else None
+-    is_drafting = bot.features.drafting
+     # Only treat attachments as images if the bot has vision enabled.
+     has_images = bot.features.vision and latest_user_has_images(messages)
+ 
+@@ -360,6 +362,210 @@ async def run_turn(
+                 guardrail_stage="input",
+             )
+ 
++    if bot.pipeline == "raw":
++        call = _raw_call(bot, messages, passthrough)
++        sources: list[dict] = []
++        effective_query: str | list[str] = text_query
++    else:
++        prepared = await _prepare_rag_call(
++            bot,
++            messages,
++            audit,
++            passthrough=passthrough,
++            text_query=text_query,
++            has_images=has_images,
++            on_stage=on_stage,
++        )
++        if isinstance(prepared, TurnResult):
++            return prepared
++        call, sources, effective_query = prepared
++
++    _stage(on_stage, STAGE_GENERATION)
++    with metrics.time_stage(metrics.STAGE_LLM):
++        status, data = await call_with_fallback(
++            call.url,
++            call.body,
++            call.headers,
++            call.models,
++            timeout=settings.main_timeout,
++            api=call.api,
++        )
++    if status != 200 or not isinstance(data, dict):
++        metrics.record_outcome(metrics.OUTCOME_ERROR, bot.id)
++        audit.emit(metrics.OUTCOME_ERROR)
++        return TurnResult(
++            metrics.OUTCOME_ERROR,
++            sources=sources,
++            effective_query=effective_query,
++            reached_llm=True,
++            upstream_status=status,
++            upstream_data=data,
++        )
++
++    # Token accounting from the upstream `usage` object (guarded when absent).
++    metrics.record_tokens(data.get("usage"), bot.id)
++
++    raw = ""
++    for choice in data.get("choices") or []:
++        raw = (choice.get("message") or {}).get("content") or ""
++        break
++
++    _stage(on_stage, STAGE_GUARDRAILS)
++    if bot.pipeline == "raw":
++        # No gateway prompt and no sources: nothing for the C4 leak guard to
++        # protect and nothing to cite. The rails and PII below still run.
++        answer, hedged, leaked = raw, False, False
++    else:
++        answer, hedged, leaked = _postprocess_turn(
++            raw, sources, enforce_citations=bot.features.citation_enforcement
++        )
++        if strict_citations and not hedged and not _citations_resolve(answer, sources):
++            answer, hedged = _CITATION_HEDGE, True
++    if guardrails:
++        try:
++            output_decision = await guardrails.check_output(
++                guardrails_profile, messages, answer
++            )
++        except GuardrailsUnavailable as exc:
++            if guardrails_settings.fail_closed:
++                raise HTTPException(503, str(exc)) from exc
++            logger.warning(
++                "guardrails unavailable during output check; failing open: %s", exc
++            )
++            output_decision = None
++        if output_decision and not output_decision.passed:
++            _log_guardrail_block(
++                stage="output",
++                profile=guardrails_profile,
++                bot_id=bot.id,
++                rail=output_decision.rail,
++                reason=output_decision.reason,
++                content=output_decision.content,
++                # The rail SUBSTITUTES its canned refusal, so `content` above is
++                # the replacement, not the text that tripped it (issue #28). Only
++                # its length is logged: user text and answers never go to logs.
++                blocked_chars=len(answer),
++            )
++            answer = guardrails_settings.refusal_message
++            metrics.record_guardrail_block("output", bot.id)
++            metrics.record_outcome(metrics.OUTCOME_GUARDRAIL_BLOCK, bot.id)
++            audit.emit(metrics.OUTCOME_GUARDRAIL_BLOCK, guardrail_stage="output")
++            return TurnResult(
++                metrics.OUTCOME_GUARDRAIL_BLOCK,
++                answer=answer,
++                sources=sources,
++                effective_query=effective_query,
++                guardrail_stage="output",
++                reached_llm=True,
++            )
++
++    # PII redaction (#6), OUTPUT stage (opt-in, off by default; the PRIMARY
++    # stage). Scrub PII the model may have echoed from context out of the served
++    # answer. Redact the model PROSE only — never the server-built Kilder footer
++    # / URLs — by splitting the footer off, redacting the body, and re-attaching.
++    # Refusals/hedges are skipped (`hedged`, and refusals carry no footer/PII).
++    if (
++        not hedged
++        and pii_settings.enabled
++        and "output" in pii_settings.stages
++    ):
++        body, footer = _split_footer(answer, sources)
++        result = pii_redact(body)
++        if result.changed:
++            for entity, count in result.entities:
++                metrics.record_pii_redaction("output", entity, count)
++            if pii_settings.mode == "block":
++                _log_pii_block(stage="output", bot_id=bot.id, entities=result.entities)
++                metrics.record_guardrail_block("output", bot.id)
++                metrics.record_outcome(metrics.OUTCOME_GUARDRAIL_BLOCK, bot.id)
++                audit.emit(metrics.OUTCOME_GUARDRAIL_BLOCK, guardrail_stage="output")
++                return TurnResult(
++                    metrics.OUTCOME_GUARDRAIL_BLOCK,
++                    answer=guardrails_settings.refusal_message,
++                    sources=sources,
++                    effective_query=effective_query,
++                    guardrail_stage="output",
++                    reached_llm=True,
++                )
++            answer = result.text + footer
++
++    # Terminal outcome for a turn that reached the LLM: the D2 citation-hedge is
++    # a distinct product-quality signal; everything else is a served answer.
++    # Classify on the explicit `hedged` flag from _postprocess — NOT on the text
++    # — so a model refusal that happens to open with the hedge phrase is counted
++    # as `answered`, not miscounted as a citation hedge.
++    if hedged:
++        metrics.record_outcome(metrics.OUTCOME_CITATION_HEDGE, bot.id)
++        audit.emit(metrics.OUTCOME_CITATION_HEDGE)
++    else:
++        metrics.record_outcome(metrics.OUTCOME_ANSWERED, bot.id)
++        audit.emit(metrics.OUTCOME_ANSWERED)
++    return TurnResult(
++        metrics.OUTCOME_CITATION_HEDGE if hedged else metrics.OUTCOME_ANSWERED,
++        answer=answer,
++        sources=sources,
++        effective_query=effective_query,
++        leaked=leaked,
++        reached_llm=True,
++    )
++
++
++@dataclass(frozen=True)
++class _UpstreamCall:
++    """The main answer call of one turn, Chat Completions-shaped."""
++
++    url: str
++    models: list[str]
++    headers: dict[str, str]
++    body: dict[str, Any]
++    # None = the gateway-wide SAGA_UPSTREAM_API.
++    api: str | None = None
++
++
++def _raw_call(bot, messages: list[dict], passthrough: dict[str, Any]) -> _UpstreamCall:
++    """The client's messages, unchanged, to the bot's own upstream.
++
++    C5 still applies (no tool affordances). The output cap applies too; the
++    fleet-only knobs (thinking, DRY) do not -- see BotUpstream.
++    """
++    upstream = bot.upstream
++    body = {k: v for k, v in passthrough.items() if k not in _STRIP_KEYS}
++    body["messages"] = messages
++    body["stream"] = False  # unified non-streaming upstream (synthesize_sse)
++    _apply_output_cap(body)
++    return _UpstreamCall(
++        url=f"{upstream.base_url.rstrip('/')}/chat/completions",
++        models=[upstream.model],
++        headers={"Authorization": f"Bearer {os.environ[upstream.api_key_env]}"},
++        body=body,
++        api=upstream.api,
++    )
++
++
++def _apply_output_cap(body: dict[str, Any]) -> None:
++    """SAGA_MAIN_MAX_OUTPUT_TOKENS on the main call; a smaller client cap wins."""
++    cap = settings.main_max_output_tokens
++    if cap > 0:
++        client_cap = body.get("max_tokens") or body.get("max_completion_tokens")
++        body["max_tokens"] = min(cap, int(client_cap)) if client_cap else cap
++        body.pop("max_completion_tokens", None)
++
++
++async def _prepare_rag_call(
++    bot,
++    messages: list[dict],
++    audit: AuditContext,
++    *,
++    passthrough: dict[str, Any],
++    text_query: str,
++    has_images: bool,
++    on_stage: Callable[[str], None] | None,
++) -> tuple[_UpstreamCall, list[dict], str | list[str]] | TurnResult:
++    """Query expansion, retrieval, the no-results refusal and the persona
++    prompt: everything a RAG turn does before the main call. Returns the call
++    plus sources and effective query, or the terminal no-results TurnResult."""
++    is_drafting = bot.features.drafting
++
+     upstream_url, upstream_models, headers = _upstream_config()
+ 
+     # Build the retrieval query: text + (optional) image summary. Drafting bots
+@@ -534,138 +740,11 @@ async def run_turn(
+     # Main-call sampling (thinking, DRY) and output cap from settings; see
+     # config.main_call_params. A client cap smaller than ours is kept.
+     upstream_body.update(settings.main_call_params())
+-    cap = settings.main_max_output_tokens
+-    if cap > 0:
+-        client_cap = upstream_body.get("max_tokens") or upstream_body.get(
+-            "max_completion_tokens"
+-        )
+-        upstream_body["max_tokens"] = (
+-            min(cap, int(client_cap)) if client_cap else cap
+-        )
+-        upstream_body.pop("max_completion_tokens", None)
+-
+-    _stage(on_stage, STAGE_GENERATION)
+-    with metrics.time_stage(metrics.STAGE_LLM):
+-        status, data = await call_with_fallback(
+-            upstream_url,
+-            upstream_body,
+-            headers,
+-            upstream_models,
+-            timeout=settings.main_timeout,
+-        )
+-    if status != 200 or not isinstance(data, dict):
+-        metrics.record_outcome(metrics.OUTCOME_ERROR, bot.id)
+-        audit.emit(metrics.OUTCOME_ERROR)
+-        return TurnResult(
+-            metrics.OUTCOME_ERROR,
+-            sources=sources,
+-            effective_query=effective_query,
+-            reached_llm=True,
+-            upstream_status=status,
+-            upstream_data=data,
+-        )
+-
+-    # Token accounting from the upstream `usage` object (guarded when absent).
+-    metrics.record_tokens(data.get("usage"), bot.id)
+-
+-    raw = ""
+-    for choice in data.get("choices") or []:
+-        raw = (choice.get("message") or {}).get("content") or ""
+-        break
+-
+-    _stage(on_stage, STAGE_GUARDRAILS)
+-    answer, hedged, leaked = _postprocess_turn(
+-        raw, sources, enforce_citations=bot.features.citation_enforcement
+-    )
+-    if strict_citations and not hedged and not _citations_resolve(answer, sources):
+-        answer, hedged = _CITATION_HEDGE, True
+-    if guardrails:
+-        try:
+-            output_decision = await guardrails.check_output(
+-                guardrails_profile, messages, answer
+-            )
+-        except GuardrailsUnavailable as exc:
+-            if guardrails_settings.fail_closed:
+-                raise HTTPException(503, str(exc)) from exc
+-            logger.warning(
+-                "guardrails unavailable during output check; failing open: %s", exc
+-            )
+-            output_decision = None
+-        if output_decision and not output_decision.passed:
+-            _log_guardrail_block(
+-                stage="output",
+-                profile=guardrails_profile,
+-                bot_id=bot.id,
+-                rail=output_decision.rail,
+-                reason=output_decision.reason,
+-                content=output_decision.content,
+-                # The rail SUBSTITUTES its canned refusal, so `content` above is
+-                # the replacement, not the text that tripped it (issue #28). Only
+-                # its length is logged: user text and answers never go to logs.
+-                blocked_chars=len(answer),
+-            )
+-            answer = guardrails_settings.refusal_message
+-            metrics.record_guardrail_block("output", bot.id)
+-            metrics.record_outcome(metrics.OUTCOME_GUARDRAIL_BLOCK, bot.id)
+-            audit.emit(metrics.OUTCOME_GUARDRAIL_BLOCK, guardrail_stage="output")
+-            return TurnResult(
+-                metrics.OUTCOME_GUARDRAIL_BLOCK,
+-                answer=answer,
+-                sources=sources,
+-                effective_query=effective_query,
+-                guardrail_stage="output",
+-                reached_llm=True,
+-            )
+-
+-    # PII redaction (#6), OUTPUT stage (opt-in, off by default; the PRIMARY
+-    # stage). Scrub PII the model may have echoed from context out of the served
+-    # answer. Redact the model PROSE only — never the server-built Kilder footer
+-    # / URLs — by splitting the footer off, redacting the body, and re-attaching.
+-    # Refusals/hedges are skipped (`hedged`, and refusals carry no footer/PII).
+-    if (
+-        not hedged
+-        and pii_settings.enabled
+-        and "output" in pii_settings.stages
+-    ):
+-        body, footer = _split_footer(answer, sources)
+-        result = pii_redact(body)
+-        if result.changed:
+-            for entity, count in result.entities:
+-                metrics.record_pii_redaction("output", entity, count)
+-            if pii_settings.mode == "block":
+-                _log_pii_block(stage="output", bot_id=bot.id, entities=result.entities)
+-                metrics.record_guardrail_block("output", bot.id)
+-                metrics.record_outcome(metrics.OUTCOME_GUARDRAIL_BLOCK, bot.id)
+-                audit.emit(metrics.OUTCOME_GUARDRAIL_BLOCK, guardrail_stage="output")
+-                return TurnResult(
+-                    metrics.OUTCOME_GUARDRAIL_BLOCK,
+-                    answer=guardrails_settings.refusal_message,
+-                    sources=sources,
+-                    effective_query=effective_query,
+-                    guardrail_stage="output",
+-                    reached_llm=True,
+-                )
+-            answer = result.text + footer
+-
+-    # Terminal outcome for a turn that reached the LLM: the D2 citation-hedge is
+-    # a distinct product-quality signal; everything else is a served answer.
+-    # Classify on the explicit `hedged` flag from _postprocess — NOT on the text
+-    # — so a model refusal that happens to open with the hedge phrase is counted
+-    # as `answered`, not miscounted as a citation hedge.
+-    if hedged:
+-        metrics.record_outcome(metrics.OUTCOME_CITATION_HEDGE, bot.id)
+-        audit.emit(metrics.OUTCOME_CITATION_HEDGE)
+-    else:
+-        metrics.record_outcome(metrics.OUTCOME_ANSWERED, bot.id)
+-        audit.emit(metrics.OUTCOME_ANSWERED)
+-    return TurnResult(
+-        metrics.OUTCOME_CITATION_HEDGE if hedged else metrics.OUTCOME_ANSWERED,
+-        answer=answer,
+-        sources=sources,
+-        effective_query=effective_query,
+-        leaked=leaked,
+-        reached_llm=True,
++    _apply_output_cap(upstream_body)
++    call = _UpstreamCall(
++        url=upstream_url, models=upstream_models, headers=headers, body=upstream_body
+     )
++    return call, sources, effective_query
+ 
+ 
+ _CITATION_NUMBER_RE = re.compile(r"\[(\d+)\]")
+diff --git a/src/saga/gateway/upstream.py b/src/saga/gateway/upstream.py
+index dfe9065..4698b05 100644
+--- a/src/saga/gateway/upstream.py
++++ b/src/saga/gateway/upstream.py
+@@ -85,16 +85,20 @@ async def call_with_fallback(
+     models: list[str],
+     *,
+     timeout: float = 120.0,
++    api: str | None = None,
+ ) -> tuple[int, dict | str]:
+     """Non-streaming variant: try each model, return first 200's JSON. On total
+     failure return (last_status, last_text).
+ 
+-    ``url`` and ``body`` are always Chat Completions-shaped. With
+-    ``settings.upstream_api == "responses"`` the request goes to the
+-    ``/responses`` sibling of ``url`` as an Open Responses body, and a 200 is
+-    translated back to a Chat Completion dict; error payloads pass through
+-    as-is so callers' status handling is unchanged."""
+-    use_responses = settings.upstream_api.strip().lower() == "responses"
++    ``url`` and ``body`` are always Chat Completions-shaped. With ``api`` (or,
++    when ``None``, ``settings.upstream_api``) == ``"responses"`` the request
++    goes to the ``/responses`` sibling of ``url`` as an Open Responses body,
++    and a 200 is translated back to a Chat Completion dict; error payloads
++    pass through as-is so callers' status handling is unchanged. A bot with
++    its own upstream passes ``api`` so the fleet-wide setting does not leak
++    onto a provider that may not speak it."""
++    wire_api = settings.upstream_api if api is None else api
++    use_responses = wire_api.strip().lower() == "responses"
+     if use_responses:
+         url = responses_api.responses_url(url)
+     last_status = 502
+diff --git a/tests/unit/test_config.py b/tests/unit/test_config.py
+index 268bfc3..e03753d 100644
+--- a/tests/unit/test_config.py
++++ b/tests/unit/test_config.py
+@@ -254,6 +254,58 @@ def test_bot_lookup_unknown_raises_keyerror(tmp_path: Path) -> None:
+         reg.bot("nope")
+ 
+ 
++_UPSTREAM = """
++    upstream:
++      base_url: https://router.example/api/v1
++      model: vendor/model-x
++      api_key_env: TEST_RAW_KEY
++"""
++
++_RAW_BOT = textwrap.dedent(
++    """
++    id: raw-bot
++    name: Raw
++    description: Test.
++    pipeline: raw
++    """
++)
++
++
++def test_raw_bot_loads_without_collection_or_prompt(tmp_path: Path) -> None:
++    root = _build_config(
++        tmp_path,
++        embeddings=_VALID_EMBEDDINGS,
++        collections=_VALID_COLLECTIONS,
++        bots={"raw-bot.yaml": _RAW_BOT + textwrap.dedent(_UPSTREAM)},
++    )
++    bot = ConfigRegistry.load(root).bot("raw-bot")
++    assert bot.collection is None and bot.prompt is None
++    assert bot.upstream.api == "chat"
++
++
++@pytest.mark.parametrize(
++    ("yaml_text", "error"),
++    [
++        # A raw bot without its own model would silently use the RAG model.
++        (_RAW_BOT, "requires an upstream"),
++        # Retrieval config on a raw bot would read as if it applied.
++        (_RAW_BOT + "collection: ai-regler\n" + textwrap.dedent(_UPSTREAM), "does not use collection"),
++        # Upstream on a RAG bot: aux/vision side-calls would not follow it.
++        (_bot(extra=_UPSTREAM), "only supported on pipeline 'raw'"),
++        (_bot().replace("collection: ai-regler\n", ""), "requires collection"),
++    ],
++)
++def test_reject_pipeline_misconfiguration(tmp_path: Path, yaml_text: str, error: str) -> None:
++    root = _build_config(
++        tmp_path,
++        embeddings=_VALID_EMBEDDINGS,
++        collections=_VALID_COLLECTIONS,
++        bots={"bot.yaml": yaml_text},
++    )
++    with pytest.raises(ConfigError, match=error):
++        ConfigRegistry.load(root)
++
++
+ # --------------------------------------------------------------------------
+ # Role-based access (#5): BotAccess.is_allowed is a pure, HTTP-free decision.
+ # --------------------------------------------------------------------------
+diff --git a/tests/unit/test_raw_bot.py b/tests/unit/test_raw_bot.py
+new file mode 100644
+index 0000000..09802b8
+--- /dev/null
++++ b/tests/unit/test_raw_bot.py
+@@ -0,0 +1,131 @@
++"""Raw bots: the client's messages go to the bot's own upstream, with the
++gateway's safety boundary (rails, audit) still in the path. Retrieval, the
++persona prompt and the Kilder footer are skipped. Upstream is monkeypatched --
++no network."""
++
++from __future__ import annotations
++
++import pytest
++from fastapi.testclient import TestClient
++
++from saga.config import BotConfig
++from saga.gateway import app as app_module
++from saga.gateway.app import app
++from saga.gateway.config import settings
++from saga.gateway.guardrails.service import GuardrailsDecision
++from saga.gateway.guardrails.settings import settings as guardrails_settings
++from saga.gateway.routes import chat as chat_module
++
++_RAW = BotConfig(
++    id="raw-test",
++    name="Raw",
++    description="Rå test.",
++    pipeline="raw",
++    upstream={
++        "base_url": "https://router.example/api/v1/",
++        "model": "vendor/model-x",
++        "api_key_env": "TEST_RAW_KEY",
++    },
++)
++
++
++class _Registry:
++    def bot(self, bot_id):
++        if bot_id != _RAW.id:
++            raise KeyError(bot_id)
++        return _RAW
++
++
++@pytest.fixture
++def client(monkeypatch) -> TestClient:
++    monkeypatch.setenv("TEST_RAW_KEY", "sk-test")
++    monkeypatch.setattr(chat_module, "get_registry", lambda: _Registry())
++
++    async def must_not_run(*args, **kwargs):
++        raise AssertionError("raw bots must not retrieve or expand")
++
++    for name in ("retrieve", "retrieve_multi", "embed_query", "rewrite_query", "decompose_query"):
++        monkeypatch.setattr(chat_module, name, must_not_run)
++    return TestClient(app)
++
++
++def _capture_call(monkeypatch, content: str = "Svar fra modellen.") -> list[dict]:
++    seen: list[dict] = []
++
++    async def fake_call(url, body, headers, models, **kwargs):
++        seen.append({"url": url, "body": body, "headers": headers, "models": models, **kwargs})
++        return 200, {"choices": [{"message": {"role": "assistant", "content": content}}]}
++
++    monkeypatch.setattr(chat_module, "call_with_fallback", fake_call)
++    return seen
++
++
++def test_raw_turn_forwards_client_messages_to_own_upstream(client, monkeypatch):
++    seen = _capture_call(monkeypatch)
++    # The fleet speaks Open Responses; a raw bot's provider must not inherit it.
++    monkeypatch.setattr(settings, "upstream_api", "responses")
++    monkeypatch.setattr(settings, "main_thinking", "off")
++    messages = [
++        {"role": "system", "content": "Du er en hjælpsom assistent."},
++        {"role": "user", "content": "Hej"},
++    ]
++
++    resp = client.post(
++        "/v1/chat/completions",
++        json={
++            "model": "raw-test",
++            "messages": messages,
++            "temperature": 0.2,
++            "tools": [{"type": "function", "function": {"name": "x"}}],
++        },
++    )
++
++    assert resp.status_code == 200
++    assert resp.json()["choices"][0]["message"]["content"] == "Svar fra modellen."
++    (call,) = seen
++    assert call["url"] == "https://router.example/api/v1/chat/completions"
++    assert call["models"] == ["vendor/model-x"]
++    assert call["headers"] == {"Authorization": "Bearer sk-test"}
++    assert call["api"] == "chat"
++    body = call["body"]
++    # No persona prompt, no post-reminder: exactly what the client sent.
++    assert body["messages"] == messages
++    assert body["temperature"] == 0.2
++    # C5 still holds; fleet-only knobs stay off a third-party provider.
++    assert "tools" not in body
++    assert "chat_template_kwargs" not in body
++    assert body["max_tokens"] == settings.main_max_output_tokens
++
++
++def test_raw_turn_output_still_goes_through_guardrails(client, monkeypatch):
++    _capture_call(monkeypatch, content="Noget rails afviser.")
++
++    class BlockingOutput:
++        async def check_input(self, profile, messages):
++            return GuardrailsDecision(passed=True)
++
++        async def check_output(self, profile, messages, answer):
++            return GuardrailsDecision(passed=False, rail="self check output")
++
++    monkeypatch.setattr(chat_module, "get_guardrails_service", lambda: BlockingOutput())
++
++    resp = client.post(
++        "/v1/chat/completions",
++        json={"model": "raw-test", "messages": [{"role": "user", "content": "Hej"}]},
++    )
++
++    assert resp.status_code == 200
++    content = resp.json()["choices"][0]["message"]["content"]
++    assert content == guardrails_settings.refusal_message
++
++
++def test_startup_refuses_raw_bot_without_key(monkeypatch):
++    monkeypatch.delenv("TEST_RAW_KEY", raising=False)
++
++    class Registry:
++        def bots(self):
++            return [_RAW]
++
++    monkeypatch.setattr(app_module, "get_registry", lambda: Registry())
++    with pytest.raises(RuntimeError, match="TEST_RAW_KEY is unset"):
++        app_module._validate_startup()

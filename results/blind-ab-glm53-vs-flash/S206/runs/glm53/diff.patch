@@ -1,0 +1,1718 @@
+diff --git a/.env.example b/.env.example
+index f39dc02..5138157 100644
+--- a/.env.example
++++ b/.env.example
+@@ -20,7 +20,8 @@ VLLM_BASE_URL=http://localhost:8000/v1
+ VLLM_MODEL=mistralai/Mistral-Small-3.2-24B-Instruct-2506
+ 
+ # Nøgle til openai-backend embedding-descriptors (`api_key_env` i
+-# config/embeddings.yaml). Tom for lokal bge-m3.
++# config/embeddings.yaml). Tom, når embedding-endepunktet ikke kræver auth
++# (ai3's llama.cpp).
+ SAGA_EMBEDDING_API_KEY=
+ 
+ # --- Wire-API ---
+diff --git a/README.md b/README.md
+index 9ab6ae3..32a3011 100644
+--- a/README.md
++++ b/README.md
+@@ -30,7 +30,7 @@ embedding-descriptor (`config/embeddings.yaml`), som begge slår op i.
+ | RAG Gateway | FastAPI, OpenAI-kompatibel, hybrid retrieval + reranker, OWASP-hærdet |
+ | Database | Postgres + pgvector + tsvector (skema `saga`) |
+ | Inferens | Svar: OpenAI-kompatible llama.cpp-værter; rå bots: OpenRouter |
+-| Embeddings / reranker | Remote llama.cpp (`qwen3-embed-4b`, `qwen3-reranker`) i k8s; lokalt `BAAI/bge-m3` + `BAAI/bge-reranker-v2-m3` |
++| Embeddings / reranker | `qwen3-embed-4b` + `qwen3-reranker` (remote llama.cpp på ai3); lokalt embeds mod samme endpoint, reranker `BAAI/bge-reranker-v2-m3` |
+ | Guardrails | NeMo Guardrails + Presidio (DK CPR/CVR/telefon) — se [`docs/guardrails.md`](docs/guardrails.md) |
+ | Audit + metrics | Audit-spor pr. chat-tur og Prometheus-metrics — se [`docs/observability.md`](docs/observability.md) |
+ | Drift | Kubernetes via Flux ([`deploy/k8s/`](deploy/k8s/README.md)) |
+@@ -78,8 +78,10 @@ curl -s localhost:8000/v1/chat/completions -H 'content-type: application/json' \
+ 
+ `seed.sh` henter kilderne i `seed/ai-regler/` og er idempotent: `saga-ingest`
+ hasher indholdet pr. dokument og springer uændrede over. `./scripts/refresh.sh`
+-genindekserer uden `init-db`. Embeddings og reranker kører lokalt som
+-default; øvrige env-vars: [`.env.example`](.env.example).
++genindekserer uden `init-db`. Embeddings kalder ai3's `qwen3-embed-4b`
++(`qwen3-embed-4b-d2560`, konfigurationens default; sæt `SAGA_EMBEDDING_API_KEY`,
++hvis endpointet kræver en), rerankeren kører lokalt som default; øvrige
++env-vars: [`.env.example`](.env.example).
+ 
+ ## Deploy
+ 
+@@ -98,7 +100,7 @@ En bot er en YAML-fil, en prompt-template og et indekseret korpus. Eksempel:
+ ```yaml
+ # config/collections.yaml
+ it-support:
+-  embedding: bge-m3
++  embedding: qwen3-embed-4b-d2560
+   description: Interne IT-supportartikler og vejledninger.
+ ```
+ 
+diff --git a/config/collections.yaml b/config/collections.yaml
+index e26872a..a420a38 100644
+--- a/config/collections.yaml
++++ b/config/collections.yaml
+@@ -2,8 +2,13 @@
+ # descriptor from embeddings.yaml. A collection binds to exactly one
+ # embedding descriptor — that binding is the single source of truth for
+ # the vector column used by both ingest and retrieval.
++#
++# Rebound (migration 0006) from bge-m3 to the same qwen3-embed-4b-d2560 as
++# production: bge-m3 was the last descriptor naming the (empty) embedding_1024
++# column, and embedding with the production model — not a second, local one —
++# is what an A/B eval and a seed run should measure anyway.
+ ai-regler:
+-  embedding: bge-m3
++  embedding: qwen3-embed-4b-d2560
+   description: AI-regler for den danske offentlige sektor.
+   # E1: never search a text another entry replaces (seed/ai-regler/sources.yaml) or an expired one;
+   # proposals stay searchable (the bots answer about them, labelled as proposals).
+@@ -12,11 +17,11 @@ ai-regler:
+ # Mixture-of-RAG-experts pilot (POST /v1/applicability/experts): one collection per expert. Sources and
+ # metadata: seed/experts/<expert>/sources.yaml; ingest with `saga-ingest run --metadata-file`.
+ expert-retshaandhaevelse:
+-  embedding: bge-m3
++  embedding: qwen3-embed-4b-d2560
+   description: Ekspert - retshåndhævelse og justits (retshåndhævelsesloven, retsplejeloven, straffuldbyrdelsesloven, LED, GDPR, forvaltningsloven/offentlighedsloven).
+ expert-infrastruktur:
+-  embedding: bge-m3
++  embedding: qwen3-embed-4b-d2560
+   description: Ekspert - infrastruktur, tele og cyber (NIS 2, teleloven, energi, CER, DORA, ePrivacy, åbent internet).
+ expert-produkter:
+-  embedding: bge-m3
++  embedding: qwen3-embed-4b-d2560
+   description: Ekspert - produkter og sikkerhed (CRA, MDR/IVDR, maskinforordningen, droner, legetøj, RED, PLD, AI-forordningen bilag I).
+diff --git a/config/embeddings.yaml b/config/embeddings.yaml
+index 835fef5..dc3389c 100644
+--- a/config/embeddings.yaml
++++ b/config/embeddings.yaml
+@@ -3,12 +3,28 @@
+ # pgvector column a collection is stored in — both ingest and retrieval
+ # resolve their vector column through this layer, so they can never drift
+ # apart.
+-bge-m3:
+-  model: BAAI/bge-m3
+-  backend: local            # sentence-transformers in-process
+-  dimension: 1024
+-  column: embedding_1024
++#
++# The collections bind to the same Qwen3-Embedding-4B the k8s overlay serves
++# (deploy/k8s/config/embeddings.yaml): local dev embeds with the production
++# model instead of a second, drifting one. The previous local default, an
++# in-process bge-m3, went with the empty embedding_1024 column it was the last
++# name of (migration 0006). ai3.lwa.dk is the operator's llama.cpp host — a
++# developer off that network mounts their own config dir (SAGA_CONFIG_DIR)
++# with an endpoint they can reach; the pyproject's sentence-transformers base
++# dependency stays for the `backend: local` code path such a descriptor uses.
++qwen3-embed-4b-d2560:
++  model: qwen3-embed-4b
++  backend: openai
++  endpoint: http://ai3.lwa.dk:8012/v1
++  api_key_env: SAGA_EMBEDDING_API_KEY
++  dimension: 2560
++  context_tokens: 4096
++  column: embedding_2560
+   normalize: true
++  query_prefix: "Instruct: Givet et juridisk spørgsmål eller en sagsbeskrivelse, find de bestemmelser i danske love, EU-retsakter og myndighedsvejledninger, der besvarer det\nQuery:"
++# Eksempel på en alternativ remote-embedder (scripts/eval-ab.sh's
++# A/B-descriptor). `endpoint` peger på en vLLM-embeddings-server, der skal
++# være nåbar fra den maskine, der kører ingest/eval.
+ jina-v5-small:
+   model: jinaai/jina-embeddings-v5-text-small
+   backend: openai           # OpenAI-compatible remote endpoint (vLLM)
+diff --git a/deploy/k8s/config/embeddings.yaml b/deploy/k8s/config/embeddings.yaml
+index 6716a43..c8d0ade 100644
+--- a/deploy/k8s/config/embeddings.yaml
++++ b/deploy/k8s/config/embeddings.yaml
+@@ -1,8 +1,10 @@
+ # Embedding descriptors — Kubernetes overlay (mounted at SAGA_CONFIG_DIR).
+ #
+ # This OVERRIDES the repo-default config/embeddings.yaml. The collections are embedded by
+-# Qwen3-Embedding-4B on ai3 (OpenAI-compatible /v1, llama.cpp) instead of the repo default
+-# in-process bge-m3 — so no GPU/torch embedding worker runs in the gateway or ingest pods.
++# Qwen3-Embedding-4B on ai3 (OpenAI-compatible /v1, llama.cpp) — no GPU/torch embedding worker
++# runs in the gateway or ingest pods. The repo default binds the same descriptor, so overlay and
++# default no longer drift (it used to: bge-m3 in-process, the last namer of the embedding_1024
++# column that migration 0006 drops).
+ # ai3.lwa.dk is referenced by name because the name resolves and outlives the address.
+ 
+ # Qwen3-Embedding-4B, CHOSEN (2026-11-22): the native 2560 dims, stored whole in embedding_2560 and
+@@ -25,21 +27,12 @@ qwen3-embed-4b-d2560:
+   normalize: true
+   query_prefix: "Instruct: Givet et juridisk spørgsmål eller en sagsbeskrivelse, find de bestemmelser i danske love, EU-retsakter og myndighedsvejledninger, der besvarer det\nQuery:"
+ 
+-# MEASUREMENT ONLY - do not bind a collection to these. The truncated widths of the same model
++# MEASUREMENT ONLY - do not bind a collection to this. The truncated width of the same model
+ # (Matryoshka prefix of the 2560-dim vector, L2-renormalised client side: output_dimensions 2560),
+ # kept because the evaluation tools (answer-test make_config/run_pathret, arms-4b build_db_wide)
+-# load them by name to reproduce the width comparison.
+-qwen3-embed-4b-d1024:
+-  model: qwen3-embed-4b
+-  backend: openai
+-  endpoint: http://ai3.lwa.dk:8012/v1
+-  api_key_env: SAGA_EMBEDDING_API_KEY
+-  dimension: 1024
+-  output_dimensions: 2560
+-  context_tokens: 4096
+-  column: embedding_1024
+-  normalize: true
+-  query_prefix: "Instruct: Givet et juridisk spørgsmål eller en sagsbeskrivelse, find de bestemmelser i danske love, EU-retsakter og myndighedsvejledninger, der besvarer det\nQuery:"
++# load it by name to reproduce the width comparison. Its 1024 sibling is gone (migration 0006
++# dropped the empty embedding_1024 column it stored into; the 1024-vs-2048-vs-2560 measurement
++# served its purpose — see ROLLOUT-4B-2048.md, "Lagret bredde: 2560 (valgt)").
+ qwen3-embed-4b-d2048:
+   model: qwen3-embed-4b
+   backend: openai
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 33f18b0..a261400 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -496,9 +496,11 @@ eller et lag der beriger requesten.
+ ### Tilføj en ny embedding / collection
+ 
+ 1. Ny descriptor i `config/embeddings.yaml`: `backend: local` (in-process) eller
+-   `openai` (kræver `endpoint`); `column` er `embedding_1024`, `embedding_2048`,
+-   `embedding_2560` eller `embedding_3072` (migration 0004 tilføjer 2048/2560 uden indeks;
+-   dense-armen er en eksakt float32-scanning), og `dimension` skal matche kolonnen. Returnerer modellen flere
++   `openai` (kræver `endpoint`); `column` er `embedding_2048`, `embedding_2560`
++   eller `embedding_3072` (migration 0004 tilføjer 2048/2560 uden indeks;
++   dense-armen er en eksakt float32-scanning — og migration 0006 dropper den
++   tomme `embedding_1024`, som ingen descriptor navngiver længere), og
++   `dimension` skal matche kolonnen. Returnerer modellen flere
+    dimensioner end kolonnen (Matryoshka, fx Qwen3-Embedding-4B: 2560), sæt
+    `output_dimensions` til modellens bredde: klienten kræver præcis den og beholder de
+    første `dimension` komponenter L2-normaliseret, for ingest og forespørgsler.
+diff --git a/docs/operations/ROLLOUT-4B-2048.md b/docs/operations/ROLLOUT-4B-2048.md
+index 2db73e9..77d5a06 100644
+--- a/docs/operations/ROLLOUT-4B-2048.md
++++ b/docs/operations/ROLLOUT-4B-2048.md
+@@ -85,13 +85,14 @@ tekst **[målt]**. Svarstien med 2048/2560 og med det ukomprimerede spørgsmål
+ | Descriptor (`deploy/k8s/config/embeddings.yaml`) | Kolonne | Lagret vektor | Status |
+ |---|---|---|---|
+ | `qwen3-embed-4b-d2560` | `embedding_2560` (migration 0004, intet indeks) | hele vektoren som serveret, normaliseret | **valgt**; bundet af `ai-regler-4b` |
+-| `qwen3-embed-4b-d1024` | `embedding_1024` | de første 1024 af 2560, L2-normaliseret | kun måling |
++| `qwen3-embed-4b-d1024` | `embedding_1024` | de første 1024 af 2560, L2-normaliseret | kun måling — **fjernet igen**: migration 0006 dropper kolonnen (tom efter 0.6B-samlingernes fjernelse; intet navngav den) |
+ | `qwen3-embed-4b-d2048` | `embedding_2048` | de første 2048 af 2560, L2-normaliseret | kun måling |
+ 
+-Alle tre: model-alias `qwen3-embed-4b`, kontekst 4096, samme danske instruktion. De to
+-afkortede bliver i konfigurationen, fordi evalueringsværktøjerne indlæser dem ved navn; ingen
+-collection må bindes til dem. Test-databaser: `saga_staging_test_t2048_4b` (1024),
+-`saga_staging_test_t2048_4b_d2048`, `saga_staging_test_t2048_4b_d2560`
++Alle tre: model-alias `qwen3-embed-4b`, kontekst 4096, samme danske instruktion. Den afkortede
++2048-bredde forbliver i konfigurationen, fordi evalueringsværktøjerne indlæser den ved navn;
++ingen collection må bindes til den. d1024 (1024-bredden) gik med kolonnen: målingen havde
++tjent sit formål — valget faldt på 2560 — og dens test-base står her som log.
++Test-databaser: `saga_staging_test_t2048_4b_d2048`, `saga_staging_test_t2048_4b_d2560`
+ (`staging-eval-v1/arms-4b/build_db_wide.py`; vektorerne er bit for bit dem, klienten gemmer).
+ 
+ ## Præcision
+@@ -162,7 +163,7 @@ Hele kortet til 4B-embedderen er muligt; så skal 0.6B, reranker, aux og tale ha
+   felter (`qwen3-embed`) serialiseres uændret (fingeraftryk og `descriptor_sha256` uændrede).
+ - Migration 0004 (`embedding_2048`, `embedding_2560`), `ALLOWED_VECTOR_COLUMNS`, eksakt
+   float32-dense-arm, `RETRIEVAL_DENSE_HALFVEC` (fra).
+-- De tre descriptorer ovenfor.
++- De to descriptorer ovenfor (d1024 er senere fjernet igen, se tabellen ovenfor).
+ - `RETRIEVAL_QUERY_COMPACTION` (`always` standard = i dag | `auto` | `when_required`), se
+   [architecture.md](../architecture.md) trin 5. Rerankeren får aldrig tekst over søgegrænsen
+   på 1.024 cl100k-tokens; et spørgsmål, der passer i embeddingkonteksten, giver aldrig 503 alene
+diff --git a/docs/service-contracts.md b/docs/service-contracts.md
+index c123b41..5b25c5c 100644
+--- a/docs/service-contracts.md
++++ b/docs/service-contracts.md
+@@ -70,9 +70,10 @@ hovedkaldets body, fx `{"reasoning_effort": "low"}`.
+ 
+ Skemaet oprettes af versionerede migrationer i `src/saga/ingest/migrations/`
+ (se [`architecture.md`](architecture.md#skema-migrationer)): `saga.documents`,
+-`saga.chunks`, `audit_log`, feedback. Fire dimensions-navngivne vektorkolonner,
+-`embedding_1024`, `embedding_2048`, `embedding_2560` og `embedding_3072`
+-([`ALLOWED_VECTOR_COLUMNS`](../src/saga/config/models.py)). Hybrid-retrieval er
++`saga.chunks`, `audit_log`, feedback. Tre dimensions-navngivne vektorkolonner,
++`embedding_2048`, `embedding_2560` og `embedding_3072`
++([`ALLOWED_VECTOR_COLUMNS`](../src/saga/config/models.py)); den tomme
++`embedding_1024`-kolonne er droppet af migration 0006. Hybrid-retrieval er
+ en ren SQL-template (`gateway/retrieval.py:_HYBRID_SQL_TEMPLATE`: dense KNN +
+ fuldtekst + RRF; `{column}` interpoleres kun efter allowlist-tjek). Fuldtekst-armen
+ bruger som standard `plainto_tsquery('danish', ...)` (alle ord kræves,
+@@ -86,8 +87,9 @@ bruger som standard `plainto_tsquery('danish', ...)` (alle ord kræves,
+ valideret af Pydantic-modeller (`src/saga/config/models.py`).
+ `EmbeddingDescriptor.column` er den fælles kilde til vektorkolonnen som både
+ ingest og retrieval binder til, så de ikke kan drive fra hinanden.
+-`EmbeddingDescriptor.backend` er `local` (in-process `sentence-transformers`,
+-`bge-m3`) eller `openai` (remote OpenAI-kompatibelt endpoint, `jina-v5-small`).
++`EmbeddingDescriptor.backend` er `local` (in-process `sentence-transformers`)
++eller `openai` (remote OpenAI-kompatibelt endpoint; de leverede descriptors
++`qwen3-embed-4b-d2560` og `jina-v5-small`).
+ `EmbeddingDescriptor.output_dimensions` (valgfri) er modellens egen bredde, når den er
+ større end kolonnens `dimension`: klienten kræver præcis den bredde og gemmer de første
+ `dimension` komponenter L2-normaliseret (Matryoshka); andre bredder afvises.
+diff --git a/docs/slides/build_slides.py b/docs/slides/build_slides.py
+index 129afac..8e3dacd 100755
+--- a/docs/slides/build_slides.py
++++ b/docs/slides/build_slides.py
+@@ -239,8 +239,8 @@ def slide_architecture(prs):
+     box(s, 3.55, 4.82, 2.6, 1.05,
+                [("CNPG saga-db", {"bold": True, "size": 11.5}),
+                 ("pgvector", {"size": 10, "color": PRIMARY}),
+-                ("embedding_1024/3072", {"size": 9, "color": MUTED}),
+-                ("dansk tsvector · HNSW/GIN", {"size": 9, "color": MUTED})],
++                ("embedding_2048/2560/3072", {"size": 9, "color": MUTED}),
++                ("dansk tsvector · GIN", {"size": 9, "color": MUTED})],
+                line=GROUPS["k8s"]["line"])
+     box(s, 6.30, 4.82, 2.6, 1.05,
+                  [("Job: saga-ingest", {"bold": True, "size": 11.5}),
+@@ -265,8 +265,8 @@ def slide_architecture(prs):
+               ("rails kører på saga-aux · ai-infer3", {"size": 8.5, "color": MUTED})],
+              line=GROUPS["infer"]["line"])
+     box(s, 9.60, 3.10, 3.2, 0.44,
+-              [("qwen3-embed  — EMBEDDINGS 1024-d", {"bold": True, "size": 10}),
+-               ("Qwen3-Embedding-0.6B · ai-infer3", {"size": 8.5, "color": MUTED})],
++              [("qwen3-embed-4b  — EMBEDDINGS 2560-d", {"bold": True, "size": 10}),
++               ("Qwen3-Embedding-4B · ai3.lwa.dk", {"size": 8.5, "color": MUTED})],
+               line=GROUPS["infer"]["line"])
+     box(s, 9.60, 3.60, 3.2, 0.44,
+               [("qwen3-reranker  — RERANK", {"bold": True, "size": 10}),
+@@ -325,8 +325,8 @@ def slide_architecture(prs):
+           "Job saga-ingest fylder basen idempotent. GPU/LAN (stål): inferensen "
+           "ligger uden for klyngen og kaldes direkte med gatewayens egen inferensnøgle over "
+           "Open Responses (/v1/responses) — qwen3.6-35b-a3b på ai-infer1 "
+-          "genererer svarene, og qwen3-embed på ai-infer3 leverer embeddings "
+-          "(genbrugt service, ingen ny model). Samme ai-infer3 kører desuden "
++          "genererer svarene, og qwen3-embed-4b på ai3 leverer embeddings "
++          "(2560-d, via llama.cpp). Samme ai-infer3 kører desuden "
+           "qwen3-reranker (llama.cpp cross-encoder) og saga-aux (Gemma 4 E4B), "
+           "en lille hurtig hjælpemodel til query-decompose/rewrite-sidekald og "
+           "NeMo-guardrails. VIDENSKILDER (guld): lovtekst og "
+@@ -410,7 +410,7 @@ def slide_landscape(prs):
+         [("saga-aux = Gemma 4 E4B", {"bold": True, "size": 10}), ("rewrite · NeMo-dommer · ai-infer3", sub)],
+         line=g_inf)
+     box(s, 9.65, 4.72, 3.17, 0.5,
+-        [("qwen3-embed · qwen3-reranker", {"bold": True, "size": 10}), ("ai-infer3 :8002 / :8003", sub)],
++        [("qwen3-embed-4b · qwen3-reranker", {"bold": True, "size": 10}), ("ai3.lwa.dk :8012 / :8003", sub)],
+         line=g_inf)
+     box(s, 9.65, 5.29, 3.17, 0.5,
+         [("saga-db (pgvector)", {"bold": True, "size": 10}), ("korpus + audit · ns saga", sub)],
+@@ -473,7 +473,7 @@ def slide_table(prs):
+         ("Vidensindlæsning (idempotent)", "Job saga-ingest", "ns saga (on demand)"),
+         ("Generation (Open Responses)", "qwen3.6-35b-a3b (llama.cpp)", "ai-infer1 · ai1.lwa.dk"),
+         ("Query-udvidelse + guardrails", "saga-aux (Gemma 4 E4B)", "ai-infer3"),
+-        ("Embeddings (1024-d)", "qwen3-embed (Qwen3-Embedding-0.6B)", "ai-infer3 (genbrugt)"),
++        ("Embeddings (2560-d)", "qwen3-embed-4b (Qwen3-Embedding-4B)", "ai3.lwa.dk (llama.cpp)"),
+         ("Reranking (cross-encoder)", "qwen3-reranker (llama.cpp, remote)", "ai-infer3"),
+         ("Videnskilder", "retsinformation · EUR-Lex · Datatilsynet · Digst", "eksterne (via ingest)"),
+         ("GitOps + secrets + supply-chain", "Flux · Vault · GH Actions→ghcr · Kyverno", "i klyngen / CI"),
+@@ -544,7 +544,7 @@ def slide_flow(prs):
+         ("1", "Login + spørgsmål", "Bruger logger ind via Keycloak (OIDC) og skriver i LibreChat"),
+         ("2", "Til gateway", "LibreChat POST'er til Saga RAG Gateway (OpenAI-kompat /v1) — bot vælges i dropdown"),
+         ("3", "Query-udvidelse", "Flerfacetteret? saga-aux splitter i op til 3 facet-forespørgsler (RAG-fusion) — ellers ét saga-aux query-rewrite"),
+-        ("4", "Embed query", "Gateway embedder forespørgslen(erne) via qwen3-embed på ai-infer3 (1024-d)"),
++        ("4", "Embed query", "Gateway embedder forespørgslen(erne) via qwen3-embed-4b på ai3 (2560-d)"),
+         ("5", "Hybrid søgning", "pgvector dense (HNSW-cosine) + dansk tsvector sparse → RRF-fusion i CNPG saga-db"),
+         ("6", "Rerank + gate", "qwen3-reranker (cross-encoder, ai-infer3, remote) → top-k; relevans-gate afviser off-topic"),
+         ("7", "Prompt m. fencing", "Kilder fences (spotlight C3) i prompt-sandwich (C2); tool-strip (C5), input-cap (B4)"),
+diff --git a/scripts/eval-ab.sh b/scripts/eval-ab.sh
+index 9c58969..ad1406f 100755
+--- a/scripts/eval-ab.sh
++++ b/scripts/eval-ab.sh
+@@ -1,7 +1,8 @@
+ #!/usr/bin/env bash
+ #
+-# eval-ab.sh — A/B-test af en NY embedder mod den nuværende bge-m3 på
+-# golden-retrieval-sættet, uden at røre den git-sporede config.
++# eval-ab.sh — A/B-test af en NY embedder mod den nuværende embedder
++# (config/-default i dag: qwen3-embed-4b-d2560, samme som produktionens
++# ai-regler-4b) på golden-retrieval-sættet, uden at røre den git-sporede config.
+ #
+ # Kører i det lokale venv (README.md#kør-lokalt) med DATABASE_URL sat.
+ # Hvad scriptet gør:
+diff --git a/seed/ai-regler/README.md b/seed/ai-regler/README.md
+index 04fd139..52d1886 100644
+--- a/seed/ai-regler/README.md
++++ b/seed/ai-regler/README.md
+@@ -6,7 +6,9 @@ bot-profilerne `ai-regelvejleder` og `intern-ai-raadgiver`
+ (se `config/bots/`).
+ 
+ Samlingen (`collection: ai-regler`) er defineret i `config/collections.yaml`
+-og bruger embedding-modellen `bge-m3`.
++og embeddes med `qwen3-embed-4b-d2560` — samme descriptor som produktionens
++`ai-regler-4b` (den tidligere lokale `bge-m3` gik med kolonnen
++`embedding_1024`, som migration 0006 dropper).
+ 
+ ## Indhold
+ 
+diff --git a/spikes/saga-gateway-dotnet/Config/ConfigModels.cs b/spikes/saga-gateway-dotnet/Config/ConfigModels.cs
+index a0638f7..64c3f83 100644
+--- a/spikes/saga-gateway-dotnet/Config/ConfigModels.cs
++++ b/spikes/saga-gateway-dotnet/Config/ConfigModels.cs
+@@ -7,16 +7,18 @@ namespace SagaGateway.Poc.Config;
+ 
+ /// <summary>The physical pgvector columns Saga knows how to read/write.
+ /// Mirrors ALLOWED_VECTOR_COLUMNS in models.py — the column name is the ONLY
+-/// value interpolated into SQL, and only after this allowlist check.</summary>
++/// value interpolated into SQL, and only after this allowlist check.
++/// (embedding_1024 was dropped from the schema by migration 0006.)</summary>
+ public static class VectorColumns
+ {
+     public static readonly IReadOnlySet<string> Allowed =
+-        new HashSet<string> { "embedding_1024", "embedding_3072" };
++        new HashSet<string> { "embedding_2048", "embedding_2560", "embedding_3072" };
+ 
+     public static readonly IReadOnlyDictionary<string, int> Dimensions =
+         new Dictionary<string, int>
+         {
+-            ["embedding_1024"] = 1024,
++            ["embedding_2048"] = 2048,
++            ["embedding_2560"] = 2560,
+             ["embedding_3072"] = 3072,
+         };
+ }
+diff --git a/spikes/saga-gateway-dotnet/Embeddings/EmbeddingsClient.cs b/spikes/saga-gateway-dotnet/Embeddings/EmbeddingsClient.cs
+index e7a16d9..78a9877 100644
+--- a/spikes/saga-gateway-dotnet/Embeddings/EmbeddingsClient.cs
++++ b/spikes/saga-gateway-dotnet/Embeddings/EmbeddingsClient.cs
+@@ -12,9 +12,11 @@ namespace SagaGateway.Poc.Embeddings;
+ ///
+ /// The descriptor names the MODEL and the expected DIMENSION (both validated on
+ /// the response, exactly like _parse_openai_response). The base URL + api key
+-/// come from configuration/env: the repo-default bge-m3 descriptor is
+-/// backend:local with no endpoint, so in a real deployment this points at the
+-/// R1 policy sidecar (see README) — the descriptor still drives model + dim.
++/// come from configuration/env: a `local`-backend descriptor (in-process Python
++/// model, no endpoint) would need a sidecar that serves it over HTTP — with the
++/// repo-default qwen3-embed-4b-d2560 every shipped descriptor is `openai` and
++/// carries its own endpoint; the configured base URL is the fallback (see
++/// README) — the descriptor still drives model + dim.
+ /// </summary>
+ public sealed class EmbeddingsClient
+ {
+diff --git a/spikes/saga-gateway-dotnet/README.md b/spikes/saga-gateway-dotnet/README.md
+index d6e7da0..b8225e6 100644
+--- a/spikes/saga-gateway-dotnet/README.md
++++ b/spikes/saga-gateway-dotnet/README.md
+@@ -38,5 +38,8 @@ curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+ ```
+ 
+ `config/` mountes (repo-default, ikke k8s-overlayet). En `local`-descriptor
+-(fx `bge-m3`) har intet `endpoint`, og .NET kan ikke køre modellen; spiken embedder
+-derfor altid over HTTP via descriptorens `endpoint` eller `Saga__Embeddings__BaseUrl`.
++(in-process Python-model, fx en sentence-transformers-embedder) har intet
++`endpoint`, og .NET kan ikke køre modellen; spiken embedder derfor altid over
++HTTP via descriptorens `endpoint` eller `Saga__Embeddings__BaseUrl`. Med
++repo-defaultets qwen3-embed-4b-d2560 er alle leverede descriptors
++`openai`-backend.
+diff --git a/spikes/saga-gateway-dotnet/Retrieval/RetrievalRepository.cs b/spikes/saga-gateway-dotnet/Retrieval/RetrievalRepository.cs
+index 3ba8ccf..f81e398 100644
+--- a/spikes/saga-gateway-dotnet/Retrieval/RetrievalRepository.cs
++++ b/spikes/saga-gateway-dotnet/Retrieval/RetrievalRepository.cs
+@@ -25,7 +25,7 @@ public sealed record RetrievedChunk(
+ /// The Python gateway additionally runs a Danish plainto_tsquery sparse arm and
+ /// fuses the two with RRF. Dense-only is an acceptable PoC per the issue: it
+ /// still proves the load-bearing claim — that Npgsql + Pgvector read the EXACT
+-/// column (embedding_1024 / embedding_3072) that the Python ingest wrote, using
++/// column (embedding_2048 / embedding_2560 / embedding_3072) that the Python ingest wrote, using
+ /// the same cosine-distance operator (&lt;=&gt;) and the same halfvec cast for
+ /// &gt;2000-dim columns the schema's expression index requires.
+ /// </summary>
+diff --git a/src/saga/config/models.py b/src/saga/config/models.py
+index 16af393..b8eae86 100644
+--- a/src/saga/config/models.py
++++ b/src/saga/config/models.py
+@@ -21,16 +21,18 @@ REDUCTION_PREFIX_L2 = "matryoshka_prefix_l2"
+ 
+ # The physical pgvector columns Saga knows how to write and query. A
+ # descriptor's ``column`` MUST be one of these — anything else is a config
+-# error, since ingest/retrieval have no column to bind to.
++# error, since ingest/retrieval have no column to bind to. embedding_1024 is
++# deliberately NOT among them: the column was dropped (migration 0006) once
++# the last descriptors naming it — the repo-default bge-m3 and the
++# qwen3-embed-4b-d1024 measurement descriptor — were retired with it.
+ ALLOWED_VECTOR_COLUMNS: frozenset[str] = frozenset(
+-    {"embedding_1024", "embedding_2048", "embedding_2560", "embedding_3072"})
++    {"embedding_2048", "embedding_2560", "embedding_3072"})
+ 
+ # Map each allowed column to the vector dimension it stores. Used to
+ # cross-validate that a descriptor's declared ``dimension`` matches the
+ # column it writes into. 2048/2560 (migration 0004): Qwen3-Embedding-4B
+ # truncated / native, searched by exact float32 scan (no index above 2000 dims).
+ _COLUMN_DIMENSIONS: dict[str, int] = {
+-    "embedding_1024": 1024,
+     "embedding_2048": 2048,
+     "embedding_2560": 2560,
+     "embedding_3072": 3072,
+diff --git a/src/saga/ingest/migrate.py b/src/saga/ingest/migrate.py
+index 7b8d188..6779b97 100644
+--- a/src/saga/ingest/migrate.py
++++ b/src/saga/ingest/migrate.py
+@@ -45,7 +45,7 @@ logger = logging.getLogger("saga.ingest.migrate")
+ # numbered migration file; discover_migrations() enforces contiguity, and the
+ # test-suite pins SCHEMA_VERSION == max(version). Bump it in the same commit
+ # that adds a new migration file.
+-SCHEMA_VERSION = 5
++SCHEMA_VERSION = 6
+ 
+ _MIGRATIONS_PACKAGE = "saga.ingest.migrations"
+ # NNNN_snake_case.sql — the four-digit prefix is the ordered version.
+diff --git a/src/saga/ingest/migrations/0006_drop_embedding_1024_column.sql b/src/saga/ingest/migrations/0006_drop_embedding_1024_column.sql
+new file mode 100644
+index 0000000..014dfe0
+--- /dev/null
++++ b/src/saga/ingest/migrations/0006_drop_embedding_1024_column.sql
+@@ -0,0 +1,17 @@
++-- 0006_drop_embedding_1024_column — drop the embedding_1024 column.
++--
++-- 0005 deferred this drop: back then two descriptors still named the column — the
++-- repo-default bge-m3 and the qwen3-embed-4b-d1024 measurement descriptor — so an
++-- empty column was cheaper than dropping it while usable configs referenced it.
++-- Both namings are gone in this change: the repo default binds its collections to
++-- the same qwen3-embed-4b-d2560 the k8s overlay serves, and the 1024-width
++-- measurement served its purpose (ROLLOUT-4B-2048.md chose the native 2560 width)
++-- and is removed with its column; the overlay keeps only d2048 for the width
++-- comparison. No live database holds embedding_1024 data: the 0.6B collections that
++-- wrote it were removed with their rows on 2026-11-25 (their HNSW index went with
++-- 0005) — the column is empty, nothing names it, nothing reads it.
++-- Contract step: the code before and after this migration tolerates the missing
++-- column (the pre-deploy migrate Job runs ahead of the gateway rollout, and every
++-- bound collection resolves embedding_2048/2560/3072 only).
++
++ALTER TABLE saga.chunks DROP COLUMN IF EXISTS embedding_1024;
+diff --git a/src/saga/ingest/migrations/README.md b/src/saga/ingest/migrations/README.md
+index f8ea6cf..1734df7 100644
+--- a/src/saga/ingest/migrations/README.md
++++ b/src/saga/ingest/migrations/README.md
+@@ -2,7 +2,7 @@
+ 
+ Ordered, versioned SQL migrations with a minimal, dependency-free runner (not Alembic).
+ 
+-- Files: `NNNN_snake_case.sql`, immutable, contiguous from `0001`: `0001_baseline.sql` (extensions, `saga` schema, `documents`, `chunks` + indexes), `0002_audit_log.sql`, `0003_feedback.sql`, `0004_wide_vector_columns.sql`, `0005_drop_embedding_1024_hnsw.sql` (the 0.6B collections' HNSW index; the column stays).
++- Files: `NNNN_snake_case.sql`, immutable, contiguous from `0001`: `0001_baseline.sql` (extensions, `saga` schema, `documents`, `chunks` + indexes), `0002_audit_log.sql`, `0003_feedback.sql`, `0004_wide_vector_columns.sql`, `0005_drop_embedding_1024_hnsw.sql` (the 0.6B collections' HNSW index), `0006_drop_embedding_1024_column.sql` (the empty 1024 column once no descriptor names it).
+ - Statements are idempotent (`CREATE ... IF NOT EXISTS`, `DROP ... IF EXISTS`) and tracked, so applying to a partially built DB is safe.
+ - `saga.schema_migrations (version, name, checksum, applied_at)` records applied files. The runner ensures the table, reads applied `{version: checksum}`, refuses to run if an applied file's checksum changed (add a new migration instead), then applies pending files in order, each in its own transaction together with its tracking row. Re-running is a no-op.
+ 
+diff --git a/src/saga/ingest/schema.sql b/src/saga/ingest/schema.sql
+index ded6873..775fe3a 100644
+--- a/src/saga/ingest/schema.sql
++++ b/src/saga/ingest/schema.sql
+@@ -3,15 +3,18 @@
+ -- The schema is applied by the ordered migrations in ingest/migrations/ (run
+ -- by `saga-ingest migrate` / init-db). 0001_baseline.sql + 0002_audit_log.sql
+ -- + 0003_feedback.sql + 0004_wide_vector_columns.sql, less what
+--- 0005_drop_embedding_1024_hnsw.sql drops, are exactly the objects below (a
+--- parity test pins this; 0004 adds its columns after `ts`). Do NOT edit to
++-- 0005_drop_embedding_1024_hnsw.sql drops and less the column
++-- 0006_drop_embedding_1024_column.sql drops, are exactly the objects below
++-- (a parity test pins this; 0004 adds its columns after `ts`). Do NOT edit to
+ -- change the schema — add a new numbered migration.
+ --
+ -- A chunk stores its vector in exactly one of the explicit dimension-named
+--- columns (embedding_1024, embedding_2048, embedding_2560, embedding_3072),
+--- chosen by the collection's EmbeddingDescriptor.column — the single source of
++-- columns (embedding_2048, embedding_2560, embedding_3072), chosen by the
++-- collection's EmbeddingDescriptor.column — the single source of
+ -- truth shared by ingest and retrieval. There is deliberately no
+--- dimension-agnostic column.
++-- dimension-agnostic column. (embedding_1024 joined the schema in 0001 and
++-- left in 0006: it was empty — nothing wrote it any more — and code no longer
++-- names it.)
+ 
+ CREATE EXTENSION IF NOT EXISTS vector;
+ CREATE EXTENSION IF NOT EXISTS pg_trgm;
+@@ -42,7 +45,6 @@ CREATE TABLE IF NOT EXISTS saga.chunks (
+     chunk_index    INT         NOT NULL,
+     text           TEXT        NOT NULL,
+     metadata       JSONB       NOT NULL DEFAULT '{}'::jsonb,
+-    embedding_1024 VECTOR(1024),   -- 0005: no index (exact scan)
+     embedding_3072 VECTOR(3072),
+     embedding_2048 VECTOR(2048),   -- 0004: Qwen3-Embedding-4B at 2048 dims (no index: exact scan)
+     embedding_2560 VECTOR(2560),   -- 0004: Qwen3-Embedding-4B native (no index: exact scan)
+diff --git a/src/saga/shared/gpu.py b/src/saga/shared/gpu.py
+index af22515..9986ce9 100644
+--- a/src/saga/shared/gpu.py
++++ b/src/saga/shared/gpu.py
+@@ -1,14 +1,17 @@
+ """Single async lock that serialises GPU-bound RAG operations.
+ 
+-Both bge-m3 (embedder) and bge-reranker-v2-m3 (cross-encoder) sit on the
+-same H100 alongside vLLM. Under concurrent load, parallel forward passes
+-fragment the GPU allocator and exhaust the buffer vLLM leaves behind
+-(``torch.OutOfMemoryError`` on 178 MiB cuBLAS handles). Serialising the
+-two models pins per-step peak memory to a single forward pass.
++The local cross-encoder (bge-reranker-v2-m3) — and any in-process
++(`backend: local`) embedder a config names — sit on the same H100
++alongside vLLM. The shipped embedding descriptors are remote (`backend:
++openai`), so today the lock effectively serialises the reranker; should a
++local embedder return, it joins the same queue. Under concurrent load, parallel
++forward passes fragment the GPU allocator and exhaust the buffer vLLM
++leaves behind (``torch.OutOfMemoryError`` on 178 MiB cuBLAS handles).
++Serialising the models pins per-step peak memory to a single forward pass.
+ 
+-Throughput ceiling becomes ~1/(embed_ms + rerank_ms) ≈ 17 RAG-ops/s, which
+-is acceptable: LLM generation takes 5-15s per chat, so hundreds of chats
+-can be in-flight simultaneously while their RAG queues through this lock.
++Throughput ceiling becomes ~1/rerank_ms, which is acceptable: LLM
++generation takes 5-15s per chat, so hundreds of chats can be in-flight
++simultaneously while their rerank queues through this lock.
+ """
+ from __future__ import annotations
+ 
+diff --git a/tests/eval/e0/harness.py b/tests/eval/e0/harness.py
+index 43aef28..188cd5a 100644
+--- a/tests/eval/e0/harness.py
++++ b/tests/eval/e0/harness.py
+@@ -671,7 +671,7 @@ def corpus_digest() -> dict:
+         d = sql("SELECT count(*) AS documents, md5(string_agg(id::text || '|' || coalesce(source_uri, '') || '|' ||"
+                 " md5(coalesce(metadata::text, '')), ',' ORDER BY id)) AS doc_md5"
+                 " FROM saga.documents WHERE collection = %s", (c,))[0]
+-        k = sql("SELECT count(*) AS chunks, count(embedding_1024) AS with_embedding_1024, max(id) AS max_chunk_id,"
++        k = sql("SELECT count(*) AS chunks, count(embedding_2560) AS with_embedding_2560, max(id) AS max_chunk_id,"
+                 " md5(string_agg(id::text || ':' || md5(text), ',' ORDER BY id)) AS chunk_md5"
+                 " FROM saga.chunks WHERE collection = %s", (c,))[0]
+         out[c] = {**d, **k}
+diff --git a/tests/eval/retrieval/eval.py b/tests/eval/retrieval/eval.py
+index 593ea55..5f6e577 100755
+--- a/tests/eval/retrieval/eval.py
++++ b/tests/eval/retrieval/eval.py
+@@ -1,7 +1,7 @@
+ #!/usr/bin/env python3
+ """Deterministic retrieval-evaluering for Saga's ``ai-regler-4b``-korpus.
+ 
+-Formål: vælge embedder (bge-m3 1024 vs. Jina 3072) og reranker-konfiguration
++Formål: at vælge embedder (fx qwen3-embed-4b-d2560 2560 vs. Jina 3072) og reranker-konfiguration
+ (none | local | remote) på TAL i stedet for fornemmelser. Ingen LLM-kald — kun
+ embedding + hybrid retrieval + (valgfri) rerank, scoret mod det DB-grundede
+ golden-sæt i ``golden-retrieval.yaml``.
+@@ -728,7 +728,7 @@ def main(argv: list[str] | None = None) -> int:
+     if args.config_dir:
+         os.environ["SAGA_CONFIG_DIR"] = args.config_dir
+     elif not os.environ.get("SAGA_CONFIG_DIR"):
+-        # Uden valgt registry: repoets config/ (lokalt seedede collections, fx ai-regler på bge-m3),
++        # Uden valgt registry: repoets config/ (lokalt seedede collections, fx ai-regler på qwen3-embed-4b-d2560),
+         # medmindre et run vælger en collection kun produktionsregistret kender (default ai-regler-4b).
+         local = yaml.safe_load((_HERE.parents[2] / "config" / "collections.yaml").read_text(encoding="utf-8"))
+         if any(r.collection not in (local or {}) for r in runs):
+diff --git a/tests/eval/retrieval/runs.example.yaml b/tests/eval/retrieval/runs.example.yaml
+index 9aaf06d..6e0f8df 100644
+--- a/tests/eval/retrieval/runs.example.yaml
++++ b/tests/eval/retrieval/runs.example.yaml
+@@ -15,19 +15,19 @@
+ #   reranker_*  : kun for reranker=remote — kontrakt med den remote backend
+ #                 (SAGA_RERANKER_ENDPOINT/MODEL/API_KEY).
+ runs:
+-  - name: bge-m3-none
++  - name: qwen-4b-none
+     collection: ai-regler
+     reranker: none
+     top_k: 10
+ 
+-  - name: bge-m3-local-rerank
++  - name: qwen-4b-local-rerank
+     collection: ai-regler
+     reranker: local
+     top_k: 10
+ 
+   # Remote reranker (saga.policy.reranker); kræver at endpointet er nåbar.
+   # Fjern kommentaren for at måle den med.
+-  # - name: bge-m3-remote-rerank
++  # - name: qwen-4b-remote-rerank
+   #   collection: ai-regler
+   #   reranker: remote
+   #   top_k: 10
+diff --git a/tests/integration/test_ingest_quality.py b/tests/integration/test_ingest_quality.py
+index fc04dff..fc226af 100644
+--- a/tests/integration/test_ingest_quality.py
++++ b/tests/integration/test_ingest_quality.py
+@@ -461,7 +461,9 @@ def test_partial_session_rechecks_untouched_documents(scenario, mutation):
+     with db.get_conn() as conn:
+         document_id = conn.execute("SELECT id FROM saga.documents WHERE source_uri = %s", (untouched.source_uri,)).fetchone()["id"]
+         if mutation == "zero_vector":
+-            conn.execute("UPDATE saga.chunks SET embedding_1024 = %s WHERE document_id = %s",
++            # the descriptor's column no longer matches a fixed width (migration 0006 retired
++            # embedding_1024): resolve the physical column the same way the ingest path does
++            conn.execute(f"UPDATE saga.chunks SET {options['descriptor'].column} = %s WHERE document_id = %s",
+                          (np.zeros(options["descriptor"].dimension, dtype=np.float32), document_id))
+         elif mutation == "missing_row":
+             conn.execute("DELETE FROM saga.chunks WHERE document_id = %s", (document_id,))
+@@ -643,8 +645,8 @@ def test_unexpected_resulting_inventory_blocks_promotion(scenario, mutation):
+         ).fetchone()["id"]
+         if mutation == "foreign_chunk":
+             conn.execute(
+-                """INSERT INTO saga.chunks (document_id, collection, chunk_index, text, metadata, embedding_1024)
+-                   SELECT %s, 'ai-regler', 0, text, metadata, embedding_1024 FROM saga.chunks LIMIT 1""",
++                f"""INSERT INTO saga.chunks (document_id, collection, chunk_index, text, metadata, {options['descriptor'].column})
++                   SELECT %s, 'ai-regler', 0, text, metadata, {options['descriptor'].column} FROM saga.chunks LIMIT 1""",
+                 (foreign_id,),
+             )
+     before = _snapshot()
+diff --git a/tests/integration/test_provision_lookup_db.py b/tests/integration/test_provision_lookup_db.py
+index 348ce7c..4698b55 100644
+--- a/tests/integration/test_provision_lookup_db.py
++++ b/tests/integration/test_provision_lookup_db.py
+@@ -106,11 +106,11 @@ def test_versions_without_the_validity_filter_the_act_is_ambiguous(act):
+ 
+ 
+ def _search(lookup_ids, mode: str, validity: str = "current") -> list[int]:
+-    query = np.zeros(1024, np.float32)
++    query = np.zeros(2048, np.float32)
+     query[500] = 1.0  # close to no chunk
+     rows = retrieval._hybrid_search_sync(
+         collection=COLLECTION, query="Hvad kræver prøveforordningen artikel 2?", embedding=query,
+-        column="embedding_1024", fuse_top=6, validity=validity, lookup_ids=lookup_ids, lookup=mode)
++        column="embedding_2048", fuse_top=6, validity=validity, lookup_ids=lookup_ids, lookup=mode)
+     return [r["chunk_id"] for r in rows]
+ 
+ 
+diff --git a/tests/integration/test_query_instruction_db.py b/tests/integration/test_query_instruction_db.py
+index 3a60f86..c525d04 100644
+--- a/tests/integration/test_query_instruction_db.py
++++ b/tests/integration/test_query_instruction_db.py
+@@ -4,7 +4,12 @@ make the stored vectors stale: the quality run's ``model_fingerprint`` (descript
+ ``query_prefix``, model revision, tokenizer) and the reuse key built from it stay the same, and
+ only the query (probe) vectors are recomputed. The frozen quality contract does bind the prefix
+ (``descriptor_sha256``, ``embedding.query_prefix``: probe query token budgets), so it is
+-re-frozen together with the descriptor. Isolated database per case (SAGA_QUALITY_TEST_DSN)."""
++re-frozen together with the descriptor. Isolated database per case (SAGA_QUALITY_TEST_DSN).
++
++The repo default now binds ai-regler to qwen3-embed-4b-d2560, whose descriptor ALREADY carries
++the production instruction, so the scenario alone can no longer provide the "no instruction
++yet" starting point the rollout grew out of: these tests start from the bare descriptor and
++re-freeze the contract exactly as build_quality_fixture would have for it."""
+ 
+ from __future__ import annotations
+ 
+@@ -25,21 +30,33 @@ INSTRUCTION = ("Instruct: Givet et juridisk spørgsmål eller en sagsbeskrivelse
+                "EU-retsakter og myndighedsvejledninger, der besvarer det\nQuery:")
+ 
+ 
+-def _stored():
++def _bare(scenario):
++    """The rollout's starting point: the bound descriptor WITHOUT its query instruction."""
++    fixture, options, calls = scenario
++    bare = options["descriptor"].model_copy(update={"query_prefix": None})
++    contract = json.loads(fixture["contract_path"].read_text())
++    contract["descriptor_sha256"] = descriptor_digest(bare)
++    contract["embedding"]["query_prefix"] = ""  # what build_quality_fixture writes for a prefix-free descriptor
++    fixture["contract_path"].write_text(json.dumps(contract))
++    return fixture, {**options, "descriptor": bare}, calls
++
++
++def _stored(descriptor):
++    # the physical column follows the descriptor's column: migration 0006 retired embedding_1024
+     with db.get_conn() as conn:
+-        return conn.execute("""
++        return conn.execute(f"""
+             SELECT (SELECT jsonb_agg(jsonb_build_object('id', c.id, 'text', c.text, 'metadata', c.metadata,
+-                                                        'vector', c.embedding_1024::text) ORDER BY c.id)
++                                                        'vector', c.{descriptor.column}::text) ORDER BY c.id)
+                     FROM saga.chunks c) AS chunks,
+                    (SELECT jsonb_agg(d.metadata->'_quality'->'model_fingerprint' ORDER BY d.id)
+                     FROM saga.documents d) AS fingerprints""").fetchone()
+ 
+ 
+ def test_turning_on_a_query_instruction_reembeds_no_passage(scenario, monkeypatch):
+-    fixture, options, calls = scenario
++    fixture, options, calls = _bare(scenario)
+     first = quality_run.run_quality_ingest(fixture["documents"], **options)
+     assert first.promoted is True
+-    before = _stored()
++    before = _stored(options["descriptor"])
+ 
+     descriptor = options["descriptor"].model_copy(update={"query_prefix": INSTRUCTION})
+     contract = json.loads(fixture["contract_path"].read_text())
+@@ -59,11 +76,11 @@ def test_turning_on_a_query_instruction_reembeds_no_passage(scenario, monkeypatc
+ 
+     assert rerun.promoted is True and all(d["reused"] for d in rerun.documents)
+     assert seen == [("query", INSTRUCTION)]  # the probe queries, with the instruction; no passage
+-    assert _stored() == before  # same vectors, texts, metadata and model fingerprints
++    assert _stored(options["descriptor"]) == before  # same vectors, texts, metadata and model fingerprints
+ 
+ 
+ def test_the_frozen_contract_still_binds_the_query_instruction(scenario):
+-    fixture, options, calls = scenario
++    fixture, options, calls = _bare(scenario)
+     quality_run.run_quality_ingest(fixture["documents"], **options)
+     descriptor = options["descriptor"].model_copy(update={"query_prefix": INSTRUCTION})
+     calls.clear()
+diff --git a/tests/integration/test_sparse_mode_db.py b/tests/integration/test_sparse_mode_db.py
+index e0db356..055ae14 100644
+--- a/tests/integration/test_sparse_mode_db.py
++++ b/tests/integration/test_sparse_mode_db.py
+@@ -36,10 +36,10 @@ def chunks(isolated_database):
+             (COLLECTION, "0" * 64)).fetchone()["id"]
+         ids = []
+         for i, text in enumerate(TEXTS):
+-            vec = np.zeros(1024, np.float32)
++            vec = np.zeros(2048, np.float32)
+             vec[i] = 1.0
+             ids.append(conn.execute(
+-                "INSERT INTO saga.chunks (document_id, collection, chunk_index, text, metadata, embedding_1024)"
++                "INSERT INTO saga.chunks (document_id, collection, chunk_index, text, metadata, embedding_2048)"
+                 " VALUES (%s, %s, %s, %s, '{}', %s) RETURNING id", (doc, COLLECTION, i, text, vec)).fetchone()["id"])
+         conn.commit()
+     return ids
+@@ -90,12 +90,12 @@ def test_a_query_without_lexemes_gives_an_empty_arm_without_error(chunks, query)
+ 
+ 
+ def test_the_hybrid_search_runs_in_both_modes(chunks, monkeypatch):
+-    query = np.zeros(1024, np.float32)
++    query = np.zeros(2048, np.float32)
+     query[1] = 1.0  # dense favours chunk 2; the keyword arm favours chunk 1
+     for mode, expect_sparse in (("all_terms", False), ("any_terms", True)):
+         monkeypatch.setattr(settings, "retrieval_sparse_mode", mode)
+         hits = retrieval._hybrid_search_sync(collection=COLLECTION, query=QUESTION, embedding=query,
+-                                             column="embedding_1024", fuse_top=10)
++                                             column="embedding_2048", fuse_top=10)
+         ids = [h["chunk_id"] for h in hits]
+         assert ids[0] == chunks[1] if not expect_sparse else chunks[0] in ids[:2]
+         rrf = {h["chunk_id"]: float(h["rrf_score"]) for h in hits}
+diff --git a/tests/integration/test_wide_vector_columns_db.py b/tests/integration/test_wide_vector_columns_db.py
+index 68cf279..fd61725 100644
+--- a/tests/integration/test_wide_vector_columns_db.py
++++ b/tests/integration/test_wide_vector_columns_db.py
+@@ -40,9 +40,9 @@ def test_wide_columns_store_exactly_and_rank_at_float32(isolated_database, width
+                               source_uri="https://example.test/a", title="A", text="\n".join(chunks), chunks=chunks,
+                               embeddings=stored, descriptor=descriptor)
+         conn.commit()
+-        rows = conn.execute(f"SELECT chunk_index, embedding_{width}::real[] AS e, embedding_1024 IS NULL AS no1024 "
++        rows = conn.execute(f"SELECT chunk_index, embedding_{width}::real[] AS e "
+                             "FROM saga.chunks ORDER BY chunk_index").fetchall()
+-    assert len(rows) == len(chunks) and all(r["no1024"] for r in rows)
++    assert len(rows) == len(chunks)
+     assert np.array_equal(np.asarray([r["e"] for r in rows], dtype=np.float32), stored)
+ 
+     query = _finalize(_vectors(1, seed=7), descriptor)[0]
+diff --git a/tests/unit/test_applicability_logic.py b/tests/unit/test_applicability_logic.py
+index 2d3f093..63ffb06 100644
+--- a/tests/unit/test_applicability_logic.py
++++ b/tests/unit/test_applicability_logic.py
+@@ -299,8 +299,8 @@ def test_assemble_shares_one_chunk_between_topics_and_keeps_chunks_of_one_docume
+ 
+ 
+ def test_hybrid_sql_is_restricted_to_documents_only_when_asked():
+-    plain = build_hybrid_sql("embedding_1024")
+-    filtered = build_hybrid_sql("embedding_1024", filtered=True)
++    plain = build_hybrid_sql("embedding_2048")
++    filtered = build_hybrid_sql("embedding_2048", filtered=True)
+     assert "uri_parts" not in plain
+     assert "uri_parts" in filtered
+     assert filtered.count("strpos(d.source_uri, p.part)") == 2  # dense and sparse arms
+diff --git a/tests/unit/test_config.py b/tests/unit/test_config.py
+index 4093970..af55af8 100644
+--- a/tests/unit/test_config.py
++++ b/tests/unit/test_config.py
+@@ -36,13 +36,13 @@ def test_real_config_resolves_ai_regelvejleder_chain() -> None:
+     assert bot.features.vision is True
+ 
+     coll = reg.collection(bot.collection)
+-    assert coll.embedding == "bge-m3"
++    assert coll.embedding == "qwen3-embed-4b-d2560"
+ 
+     emb = reg.embedding_for_collection(bot.collection)
+-    assert emb.name == "bge-m3"
+-    assert emb.column == "embedding_1024"
+-    assert emb.dimension == 1024
+-    assert emb.backend == "local"
++    assert emb.name == "qwen3-embed-4b-d2560"
++    assert emb.column == "embedding_2560"
++    assert emb.dimension == 2560
++    assert emb.backend == "openai"
+ 
+ 
+ def test_real_config_uses_audience_specific_guardrail_profiles() -> None:
+@@ -88,19 +88,21 @@ def _build_config(
+     return root
+ 
+ 
+-# Reusable valid fragments.
++# Reusable valid fragments (2048: the narrowest allowed column keeps the
++# fixtures honest about a NON-default width).
+ _VALID_EMBEDDINGS = """
+-    bge-m3:
+-      model: BAAI/bge-m3
+-      backend: local
+-      dimension: 1024
+-      column: embedding_1024
++    embed-2048:
++      model: some/embed
++      backend: openai
++      endpoint: http://embeds:8000/v1
++      dimension: 2048
++      column: embedding_2048
+       normalize: true
+ """
+ 
+ _VALID_COLLECTIONS = """
+     ai-regler:
+-      embedding: bge-m3
++      embedding: embed-2048
+       description: Test.
+ """
+ 
+@@ -152,10 +154,11 @@ def test_reject_column_outside_allowlist(tmp_path: Path) -> None:
+     root = _build_config(
+         tmp_path,
+         embeddings="""
+-            bge-m3:
+-              model: BAAI/bge-m3
+-              backend: local
+-              dimension: 1024
++            embed-2048:
++              model: some/embed
++              backend: openai
++              endpoint: http://embeds:8000/v1
++              dimension: 2048
+               column: embedding
+               normalize: true
+         """,
+@@ -166,17 +169,41 @@ def test_reject_column_outside_allowlist(tmp_path: Path) -> None:
+         ConfigRegistry.load(root)
+ 
+ 
+-def test_reject_dimension_column_mismatch(tmp_path: Path) -> None:
++def test_reject_retired_embedding_1024_column(tmp_path: Path) -> None:
++    """0006 dropped the column; a descriptor naming it must not load again."""
+     root = _build_config(
+         tmp_path,
+         embeddings="""
+             bge-m3:
+               model: BAAI/bge-m3
+               backend: local
+-              dimension: 3072
++              dimension: 1024
+               column: embedding_1024
+               normalize: true
+         """,
++        collections="""
++            ai-regler:
++              embedding: bge-m3
++              description: Test.
++        """,
++        bots={"test-bot.yaml": _bot()},
++    )
++    with pytest.raises(ConfigError, match="allowed vector column"):
++        ConfigRegistry.load(root)
++
++
++def test_reject_dimension_column_mismatch(tmp_path: Path) -> None:
++    root = _build_config(
++        tmp_path,
++        embeddings="""
++            embed-2048:
++              model: some/embed
++              backend: openai
++              endpoint: http://embeds:8000/v1
++              dimension: 3072
++              column: embedding_2048
++              normalize: true
++        """,
+         collections=_VALID_COLLECTIONS,
+         bots={"test-bot.yaml": _bot()},
+     )
+diff --git a/tests/unit/test_embedding_parity.py b/tests/unit/test_embedding_parity.py
+index 2b69b4b..95a29f2 100644
+--- a/tests/unit/test_embedding_parity.py
++++ b/tests/unit/test_embedding_parity.py
+@@ -85,10 +85,11 @@ def test_ingest_retrieval_column_parity_real(collection: str) -> None:
+     _assert_parity(_REAL_REG, collection)
+ 
+ 
+-# --- a synthetic registry that also exercises the 3072 column --------------
+-# The shipped config only uses bge-m3 -> embedding_1024 today. A synthetic
+-# tmp_path registry adds a 3072-dim collection so the parity invariant is proven
+-# for the OTHER allowed column too, not just the one the repo happens to use now.
++# --- a synthetic registry that also exercises the two other columns ----------
++# The shipped config binds every collection to qwen3-embed-4b-d2560 -> embedding_2560
++# today. A synthetic tmp_path registry adds collections under embedding_2048 and
++# embedding_3072 so the parity invariant is proven for the OTHER allowed columns
++# too, not just the one the repo ships.
+ 
+ 
+ def _write(path: Path, content: str) -> None:
+@@ -101,11 +102,12 @@ def _synthetic_registry(tmp_path: Path) -> ConfigRegistry:
+     _write(
+         root / "embeddings.yaml",
+         """
+-        bge-m3:
+-          model: BAAI/bge-m3
+-          backend: local
+-          dimension: 1024
+-          column: embedding_1024
++        mid-2048:
++          model: some/mid-embed
++          backend: openai
++          endpoint: http://embeds:8000/v1
++          dimension: 2048
++          column: embedding_2048
+           normalize: true
+         big-3072:
+           model: some/large-embed
+@@ -120,7 +122,7 @@ def _synthetic_registry(tmp_path: Path) -> ConfigRegistry:
+         root / "collections.yaml",
+         """
+         ai-regler:
+-          embedding: bge-m3
++          embedding: mid-2048
+           description: AI-regler.
+         synthetic-3072:
+           embedding: big-3072
+@@ -147,7 +149,7 @@ def test_ingest_retrieval_column_parity_synthetic(tmp_path: Path) -> None:
+     for collection in collections:
+         _assert_parity(reg, collection)
+ 
+-    # Explicit: the synthetic 3072 collection really does resolve to the OTHER
+-    # allowed column, so this test genuinely covers embedding_3072.
++    # Explicit: the synthetic collections really do resolve to the OTHER
++    # allowed columns, so this test genuinely covers 2048 and 3072.
+     assert resolve_column(reg.embedding_for_collection("synthetic-3072")) == "embedding_3072"
+-    assert resolve_column(reg.embedding_for_collection("ai-regler")) == "embedding_1024"
++    assert resolve_column(reg.embedding_for_collection("ai-regler")) == "embedding_2048"
+diff --git a/tests/unit/test_embedding_query_prefix.py b/tests/unit/test_embedding_query_prefix.py
+index f0d90a3..0ac78d6 100644
+--- a/tests/unit/test_embedding_query_prefix.py
++++ b/tests/unit/test_embedding_query_prefix.py
+@@ -24,7 +24,7 @@ PREFIX = "Instruct: Given a question, retrieve the provisions that govern it\nQu
+ 
+ def _descriptor(**extra) -> EmbeddingDescriptor:
+     return EmbeddingDescriptor(name="e", model="m", backend="openai", endpoint="http://embed.test/v1",
+-                               dimension=1024, column="embedding_1024", **extra)
++                               dimension=2048, column="embedding_2048", **extra)
+ 
+ 
+ @pytest.fixture
+@@ -35,7 +35,7 @@ def sent(monkeypatch) -> list[list[str]]:
+     def handler(request: httpx.Request) -> httpx.Response:
+         texts = json.loads(request.content)["input"]
+         inputs.append(texts)
+-        return httpx.Response(200, json={"data": [{"index": i, "embedding": [1.0] + [0.0] * 1023}
++        return httpx.Response(200, json={"data": [{"index": i, "embedding": [1.0] + [0.0] * 2047}
+                                                   for i in range(len(texts))]})
+ 
+     transport = httpx.MockTransport(handler)
+diff --git a/tests/unit/test_embedding_reduction.py b/tests/unit/test_embedding_reduction.py
+index 83eb84c..c7aeaf6 100644
+--- a/tests/unit/test_embedding_reduction.py
++++ b/tests/unit/test_embedding_reduction.py
+@@ -1,5 +1,5 @@
+ """A descriptor whose model returns more dimensions than its column stores (Qwen3-Embedding-4B:
+-2560 native, 1024 stored): the client requires exactly the native width and keeps the Matryoshka
++2560 native, 2048 stored): the client requires exactly the native width and keeps the Matryoshka
+ prefix, L2-renormalised, through the one shared reduction (embedding_arms.reduce_and_normalise)
+ for ingest (embed_texts) and gateway (embed_query/embed_queries) alike. Any other width is refused.
+ The serialised descriptor (ingest model fingerprint, frozen-contract digest) covers native width,
+@@ -7,7 +7,9 @@ stored width and reduction, and is unchanged for descriptors that do not use the
+ 
+ The fixture vectors are three passage vectors of the arms-4b staging run (2026-11-22, the
+ temporary qwen3-embed-4b server, 2560 dims) and their 1024-dim reduction as the arm comparison
+-computed it (arm A1)."""
++computed it (arm A1). The 1024 column that reduction was stored into is gone (migration 0006);
++the fixture stays as the reduction's MEASURED pin - reduce_and_normalise(vectors, 1024) must
++still compute those bytes - while the pipeline tests below use the surviving d2048 descriptor."""
+ 
+ from __future__ import annotations
+ 
+@@ -42,7 +44,7 @@ def registry() -> ConfigRegistry:
+ 
+ @pytest.fixture(scope="module")
+ def d4b(registry) -> EmbeddingDescriptor:
+-    return registry.embedding("qwen3-embed-4b-d1024")
++    return registry.embedding("qwen3-embed-4b-d2048")
+ 
+ 
+ def _serve(monkeypatch, vectors: np.ndarray) -> list[list[str]]:
+@@ -62,7 +64,9 @@ def _serve(monkeypatch, vectors: np.ndarray) -> list[list[str]]:
+     return sent
+ 
+ 
+-def test_fixture_is_the_arm_comparisons_reduction():
++def test_the_shared_reduction_still_reproduces_the_arms_a1_reduction():
++    """The 1024 reduction is the one width with an externally measured pin (arm A1, 2026-11-22):
++    it keeps the shared function honest even though the column it stored into is dropped (0006)."""
+     assert NATIVE.shape == (3, 2560) and STORED.shape == (3, 1024)
+     assert np.array_equal(reduce_and_normalise(NATIVE, 1024).astype(np.float32), STORED)
+ 
+@@ -72,10 +76,11 @@ def test_ingest_and_gateway_reduce_native_vectors_with_the_shared_function(monke
+     passages = embedding.embed_texts(["a", "b", "c"], d4b)  # the ingest path
+     one = asyncio.run(embedding.embed_query("q", d4b))  # gateway, one query
+     many = asyncio.run(embedding.embed_queries(["q1", "q2", "q3"], d4b))  # gateway, multi-query
+-    assert passages.dtype == np.float32 and passages.shape == (3, 1024)
+-    assert np.array_equal(passages, STORED)
+-    assert np.array_equal(one, STORED[0])
+-    assert np.array_equal(np.stack(many), STORED)
++    expected = reduce_and_normalise(NATIVE, 2048).astype(np.float32)
++    assert passages.dtype == np.float32 and passages.shape == (3, 2048)
++    assert np.array_equal(passages, expected)
++    assert np.array_equal(one, expected[0])
++    assert np.array_equal(np.stack(many), expected)
+     assert np.allclose(np.linalg.norm(passages, axis=1), 1.0, atol=1e-6)
+     # no "dimensions" request parameter: the server ignores it; the prefix stays query-only
+     assert sent[0] == ["a", "b", "c"] and sent[1] == [d4b.query_prefix + "q"]
+@@ -95,7 +100,9 @@ def test_2048_truncates_and_2560_keeps_the_native_vector(monkeypatch, registry):
+ def test_wide_columns_are_allowed_with_their_widths():
+     from saga.config import ALLOWED_VECTOR_COLUMNS
+ 
+-    assert {"embedding_2048", "embedding_2560"} <= ALLOWED_VECTOR_COLUMNS
++    assert {"embedding_2048", "embedding_2560", "embedding_3072"} <= ALLOWED_VECTOR_COLUMNS
++    # 0006 retired embedding_1024 together with its last descriptors; it must stay out.
++    assert "embedding_1024" not in ALLOWED_VECTOR_COLUMNS
+     with pytest.raises(ValidationError, match="does not match column"):
+         EmbeddingDescriptor(name="e", model="m", backend="openai", endpoint="http://e.test/v1",
+                             dimension=2048, column="embedding_2560")
+@@ -112,7 +119,7 @@ def test_a_backend_returning_another_width_is_refused(monkeypatch, d4b, registry
+ 
+ def test_a_zero_prefix_is_refused_not_stored(monkeypatch, d4b):
+     vector = np.zeros((1, 2560), dtype=np.float32)
+-    vector[0, 2000] = 1.0  # non-zero only beyond the stored prefix
++    vector[0, 2400] = 1.0  # non-zero only beyond the stored 2048 prefix
+     _serve(monkeypatch, vector)
+     with pytest.raises(RuntimeError, match="reduction"):
+         embedding.embed_texts(["a"], d4b)
+@@ -120,16 +127,15 @@ def test_a_zero_prefix_is_refused_not_stored(monkeypatch, d4b):
+ 
+ def test_only_ai_regler_4b_uses_4b_and_the_answer_bots_search_it(registry):
+     shapes = {}
+-    for width in (1024, 2048, 2560):
++    for width in (2048, 2560):
+         d = registry.embedding(f"qwen3-embed-4b-d{width}")
+         shapes[width] = (d.model, d.dimension, d.output_dimensions, d.column)
+         assert d.context_tokens == 4096 and d.normalize
+         assert d.query_prefix and d.query_prefix == registry.embedding("qwen3-embed-4b-d2560").query_prefix
+-    assert shapes == {1024: ("qwen3-embed-4b", 1024, 2560, "embedding_1024"),
+-                      2048: ("qwen3-embed-4b", 2048, 2560, "embedding_2048"),
++    assert shapes == {2048: ("qwen3-embed-4b", 2048, 2560, "embedding_2048"),
+                       2560: ("qwen3-embed-4b", 2560, None, "embedding_2560")}
+     bound = {name: registry.collection(name).embedding for name in registry._collections}
+-    assert bound == {"ai-regler-4b": "qwen3-embed-4b-d2560"}  # d1024/d2048: measurement only
++    assert bound == {"ai-regler-4b": "qwen3-embed-4b-d2560"}  # d2048: measurement only
+     # rollout step D: the answer bots search ai-regler-4b; G3b: applicability and its source scope too
+     on_4b = {name for name in registry._bots if registry.bot(name).collection == "ai-regler-4b"}
+     assert on_4b == {"ai-regelvejleder", "intern-ai-raadgiver"}
+@@ -138,18 +144,23 @@ def test_only_ai_regler_4b_uses_4b_and_the_answer_bots_search_it(registry):
+ 
+ 
+ def test_descriptors_without_the_new_fields_serialise_as_before():
+-    bge = ConfigRegistry.load(ROOT / "config").embedding("bge-m3")  # the repo default: no reduction, no context
+-    dumped = bge.model_dump(mode="json")
++    # The repo default's former field-less example (bge-m3) is retired with embedding_1024
++    # (migration 0006); the serialisation guarantee is descriptor-independent, so a synthetic
++    # field-less descriptor now stands in for it.
++    plain = EmbeddingDescriptor(name="fixture-plain", model="m", backend="openai",
++                                 endpoint="http://embed.test/v1", dimension=2048, column="embedding_2048")
++    dumped = plain.model_dump(mode="json")
+     assert "output_dimensions" not in dumped and "context_tokens" not in dumped and "reduction" not in dumped
+-    # pinned (2026-11-25): a serialisation change would move every ingest fingerprint and frozen-contract digest
+-    assert descriptor_digest(bge) == "4de86f8fa7d9ad3e591950fff396b226ee0d10e0fc6e978083a3e7e1eeb349de"
+-    assert digest_json(bge.model_dump(mode="json", exclude={"query_prefix"})) == (
+-        "961e26138c7555496421c0cf0d6cc65f78608fdbafb02becd856cad217ef7fe1")
++    # pinned at the embedding_1024 retirement: a serialisation change would move every ingest
++    # fingerprint and frozen-contract digest
++    assert descriptor_digest(plain) == "ab29daf593035bc629f722062ec3d206615a9f482773f8e95898dce750019db2"
++    assert digest_json(plain.model_dump(mode="json", exclude={"query_prefix"})) == (
++        "d92200d4d7314016e97df8a81d6cc87f714e28438ea950a3466e265108ba5ae2")
+ 
+ 
+ def test_the_fingerprint_covers_native_width_stored_width_and_reduction(d4b):
+     dumped = d4b.model_dump(mode="json", exclude={"query_prefix"})  # the ingest fingerprint's part
+-    assert (dumped["output_dimensions"], dumped["dimension"], dumped["reduction"]) == (2560, 1024, REDUCTION_PREFIX_L2)
++    assert (dumped["output_dimensions"], dumped["dimension"], dumped["reduction"]) == (2560, 2048, REDUCTION_PREFIX_L2)
+     other_native = d4b.model_copy(update={"output_dimensions": 4096})
+     assert digest_json(other_native.model_dump(mode="json", exclude={"query_prefix"})) != digest_json(dumped)
+     same_model_native = d4b.model_copy(update={"output_dimensions": None})
+@@ -157,7 +168,7 @@ def test_the_fingerprint_covers_native_width_stored_width_and_reduction(d4b):
+ 
+ 
+ @pytest.mark.parametrize("extra, message", [
+-    ({"output_dimensions": 1024}, "must exceed dimension"),
++    ({"output_dimensions": 2048}, "must exceed dimension"),
+     ({"output_dimensions": 512}, "must exceed dimension"),
+     ({"output_dimensions": 2560, "normalize": False}, "needs normalize"),
+     ({"context_tokens": 0}, "greater than 0"),
+@@ -165,4 +176,4 @@ def test_the_fingerprint_covers_native_width_stored_width_and_reduction(d4b):
+ def test_invalid_reduction_settings_are_refused(extra, message):
+     with pytest.raises(ValidationError, match=message):
+         EmbeddingDescriptor(name="e", model="m", backend="openai", endpoint="http://e.test/v1",
+-                            dimension=1024, column="embedding_1024", **extra)
++                            dimension=2048, column="embedding_2048", **extra)
+diff --git a/tests/unit/test_gateway_retrieval.py b/tests/unit/test_gateway_retrieval.py
+index ce1fc14..3bdb576 100644
+--- a/tests/unit/test_gateway_retrieval.py
++++ b/tests/unit/test_gateway_retrieval.py
+@@ -34,11 +34,12 @@ def _build_registry(tmp_path: Path) -> ConfigRegistry:
+     _write(
+         root / "embeddings.yaml",
+         """
+-        bge-m3:
+-          model: BAAI/bge-m3
+-          backend: local
+-          dimension: 1024
+-          column: embedding_1024
++        mid-2048:
++          model: some/mid-embed
++          backend: openai
++          endpoint: http://embeds:8000/v1
++          dimension: 2048
++          column: embedding_2048
+           normalize: true
+         big-3072:
+           model: some/large-embed
+@@ -53,7 +54,7 @@ def _build_registry(tmp_path: Path) -> ConfigRegistry:
+         root / "collections.yaml",
+         """
+         ai-regler:
+-          embedding: bge-m3
++          embedding: mid-2048
+           description: AI-regler.
+         synthetic-3072:
+           embedding: big-3072
+@@ -73,13 +74,13 @@ def _build_registry(tmp_path: Path) -> ConfigRegistry:
+     return ConfigRegistry.load(root)
+ 
+ 
+-def test_column_resolved_from_registry_1024(tmp_path: Path) -> None:
++def test_column_resolved_from_registry_2048(tmp_path: Path) -> None:
+     reg = _build_registry(tmp_path)
+     column = reg.embedding_for_collection("ai-regler").column
+-    assert column == "embedding_1024"
++    assert column == "embedding_2048"
+ 
+     sql = build_hybrid_sql(column)
+-    assert "embedding_1024 <=> %(embedding)s" in sql
++    assert "embedding_2048 <=> %(embedding)s" in sql
+     assert "embedding_3072" not in sql
+     # bind params, not identifiers, for the rest.
+     assert "WHERE collection = %(collection)s" in sql  # dense arm
+@@ -94,8 +95,8 @@ def test_column_resolved_from_registry_3072(tmp_path: Path) -> None:
+ 
+     sql = build_hybrid_sql(column)
+     assert "embedding_3072 <=> %(embedding)s" in sql and "halfvec" not in sql
+-    # the 1024 column must not leak into a 3072 collection's query.
+-    assert "embedding_1024" not in sql
++    # the 2048 column must not leak into a 3072 collection's query.
++    assert "embedding_2048" not in sql
+ 
+ 
+ def test_build_hybrid_sql_rejects_unknown_column() -> None:
+@@ -108,17 +109,18 @@ def test_build_hybrid_sql_rejects_unknown_column() -> None:
+ def test_build_hybrid_sql_is_exact_float32_unless_halfvec_is_opted_in() -> None:
+     """Every column is compared at its stored float32 precision by default (the dense arm is an
+     exact scan, so the halfvec cast of an expression index buys nothing but precision loss);
+-    ``retrieval_dense_halfvec`` / ``halfvec=True`` restores the cast for columns over 2000 dims
+-    and never touches a column within the plain-vector limit."""
+-    for column in ("embedding_1024", "embedding_2048", "embedding_2560", "embedding_3072"):
++    ``retrieval_dense_halfvec`` / ``halfvec=True`` restores the cast for columns over 2000 dims.
++    Since migration 0006 every remaining column is over the plain-vector limit (2048 included),
++    so the opt-in applies to each; the 1024 column was the last sub-limit exception."""
++    for column in ("embedding_2048", "embedding_2560", "embedding_3072"):
+         sql = build_hybrid_sql(column)
+         assert "halfvec" not in sql
+         assert f"{column} <=> %(embedding)s" in sql and f"c.{column} <=> %(embedding)s" in sql
+-    assert "halfvec" not in build_hybrid_sql("embedding_1024", halfvec=True)
+     for column, dim in (("embedding_2048", 2048), ("embedding_2560", 2560), ("embedding_3072", 3072)):
+         sql = build_hybrid_sql(column, halfvec=True)
+         assert f"{column}::halfvec({dim}) <=> %(embedding)s::halfvec({dim})" in sql
+         assert f"c.{column}::halfvec({dim})" in sql
++        assert f"{column} <=> %(embedding)s" not in sql
+ 
+ 
+ def test_the_halfvec_setting_is_off_by_default_and_read_per_query(monkeypatch) -> None:
+@@ -192,7 +194,7 @@ async def test_retrieve_multi_unions_pools_and_routes_rerank_to_home_facet(
+         collection="ai-regler",
+         subqueries=[(original, emb), (ai_facet, emb), (gdpr_facet, emb)],
+         rerank_query=original,
+-        column="embedding_1024",
++        column="embedding_2048",
+         top_k=10,
+         use_reranker=True,
+         union_cap=60,
+@@ -253,7 +255,7 @@ async def test_each_facets_best_hit_outranks_another_facets_tail(monkeypatch) ->
+             ("overførsel til tredjelande efter GDPR kapitel V", emb),
+         ],
+         rerank_query="original",
+-        column="embedding_1024",
++        column="embedding_2048",
+         top_k=10,
+         use_reranker=True,
+         union_cap=60,
+@@ -318,7 +320,7 @@ async def test_retrieve_multi_best_facet_score_survives_gate(monkeypatch) -> Non
+         collection="ai-regler",
+         subqueries=[(original, emb), (gdpr_facet, emb)],
+         rerank_query=original,  # scoring against THIS would gate the GDPR chunk out
+-        column="embedding_1024",
++        column="embedding_2048",
+         top_k=6,
+         use_reranker=True,
+         union_cap=60,
+@@ -344,7 +346,7 @@ async def test_retrieve_multi_gate_empty_when_both_floors_missed(monkeypatch) ->
+         collection="ai-regler",
+         subqueries=[("q1", emb), ("q2", emb)],
+         rerank_query="q1",
+-        column="embedding_1024",
++        column="embedding_2048",
+         top_k=6,
+         use_reranker=True,
+         union_cap=60,
+@@ -368,7 +370,7 @@ async def test_retrieve_multi_dense_floor_rescues_low_rerank(monkeypatch) -> Non
+         collection="ai-regler",
+         subqueries=[("q1", emb), ("q2", emb)],
+         rerank_query="q1",
+-        column="embedding_1024",
++        column="embedding_2048",
+         top_k=6,
+         use_reranker=True,
+         union_cap=60,
+@@ -394,7 +396,7 @@ async def test_retrieve_single_query_preserves_sql_order(monkeypatch) -> None:
+         collection="ai-regler",
+         query="q",
+         embedding=emb,
+-        column="embedding_1024",
++        column="embedding_2048",
+         top_k=6,
+         use_reranker=True,
+     )
+@@ -428,7 +430,7 @@ async def test_rerank_failure_serves_rrf_order_instead_of_raising(monkeypatch) -
+         collection="ai-regler",
+         query="q",
+         embedding=emb,
+-        column="embedding_1024",
++        column="embedding_2048",
+         top_k=6,
+         use_reranker=True,
+     )
+@@ -458,7 +460,7 @@ async def test_rerank_failure_still_honours_the_dense_floor(monkeypatch) -> None
+         collection="ai-regler",
+         query="q",
+         embedding=emb,
+-        column="embedding_1024",
++        column="embedding_2048",
+         top_k=6,
+         use_reranker=True,
+     )
+@@ -480,7 +482,7 @@ async def test_multi_query_rerank_failure_also_degrades(monkeypatch) -> None:
+         collection="ai-regler",
+         subqueries=[("q1", emb), ("q2", emb)],
+         rerank_query="q1",
+-        column="embedding_1024",
++        column="embedding_2048",
+         top_k=6,
+         use_reranker=True,
+         union_cap=60,
+@@ -637,7 +639,7 @@ def adopted(monkeypatch, tmp_path: Path) -> str:
+     root = tmp_path / "config"
+     shutil.copytree(Path(__file__).resolve().parents[2] / "config", root)
+     with (root / "collections.yaml").open("a", encoding="utf-8") as f:
+-        f.write("\nadopted:\n  embedding: bge-m3\n  description: Kun vedtagne tekster.\n"
++        f.write("\nadopted:\n  embedding: qwen3-embed-4b-d2560\n  description: Kun vedtagne tekster.\n"
+                 "  validity_filter: current_adopted\n")
+     registry = ConfigRegistry.load(root)
+     monkeypatch.setattr(retr_module, "get_registry", lambda: registry)
+@@ -645,20 +647,20 @@ def adopted(monkeypatch, tmp_path: Path) -> str:
+ 
+ 
+ def test_validity_filter_restricts_both_arms() -> None:
+-    plain = build_hybrid_sql("embedding_1024")
++    plain = build_hybrid_sql("embedding_2048")
+     assert "as_of" not in plain and "replacedBy" not in plain  # off: the SQL is what it was
+ 
+-    sql = build_hybrid_sql("embedding_1024", validity="current_adopted")
++    sql = build_hybrid_sql("embedding_2048", validity="current_adopted")
+     assert sql.count("d.metadata->>'replacedBy' IS NOT NULL") == 2  # dense arm and sparse arm
+     assert sql.count("d.metadata->>'status' IN ('draft', 'proposal')") == 2
+     assert sql.count("d.metadata->>'inForceTo' < %(as_of)s") == 2
+     # `current` keeps the proposals: a general Q&A collection answers about them, labelled.
+-    current = build_hybrid_sql("embedding_1024", validity="current")
++    current = build_hybrid_sql("embedding_2048", validity="current")
+     assert current.count("d.metadata->>'replacedBy' IS NOT NULL") == 2 and "'draft'" not in current
+     assert "AND document_id NOT IN" in sql and "AND c.document_id NOT IN" in sql
+     assert "uri_parts" not in sql
+ 
+-    both = build_hybrid_sql("embedding_1024", filtered=True, validity="current")
++    both = build_hybrid_sql("embedding_2048", filtered=True, validity="current")
+     assert both.count("%(uri_parts)s") == 2 and both.count("%(as_of)s") == 2
+ 
+ 
+@@ -671,7 +673,7 @@ async def test_validity_filter_follows_the_collection_and_leaves_pinned_searches
+ 
+     monkeypatch.setattr(retr_module, "_hybrid_search_sync", fake_hybrid)
+     emb = np.zeros(4, dtype=np.float32)
+-    common = {"column": "embedding_1024", "top_k": 6, "use_reranker": False}
++    common = {"column": "embedding_2048", "top_k": 6, "use_reranker": False}
+ 
+     # No argument: the collection's own setting decides, for every sub-query.
+     await retrieve_multi(
+@@ -708,10 +710,10 @@ async def test_validity_filter_follows_the_collection_and_leaves_pinned_searches
+ 
+ 
+ def test_the_other_pool_is_the_complement_of_the_binding_pool() -> None:
+-    assert "sourceType" not in build_hybrid_sql("embedding_1024")  # one pool: the SQL is what it was
++    assert "sourceType" not in build_hybrid_sql("embedding_2048")  # one pool: the SQL is what it was
+ 
+-    binding = build_hybrid_sql("embedding_1024", pool="binding")
+-    other = build_hybrid_sql("embedding_1024", pool="other")
++    binding = build_hybrid_sql("embedding_2048", pool="binding")
++    other = build_hybrid_sql("embedding_2048", pool="other")
+     declared = "(SELECT d.id FROM saga.documents d WHERE d.collection = %(collection)s AND d.metadata->>'sourceType' = 'binding')"
+     # Both arms of each search; and "other" is NOT IN the very set "binding" is IN, so a
+     # document with no sourceType (a NULL a `<>` comparison would drop) lands in "other".
+@@ -719,7 +721,7 @@ def test_the_other_pool_is_the_complement_of_the_binding_pool() -> None:
+     assert other.count("document_id NOT IN " + declared) == 2
+     assert "NOT IN " + declared not in binding
+ 
+-    with_validity = build_hybrid_sql("embedding_1024", validity="current", pool="binding")
++    with_validity = build_hybrid_sql("embedding_2048", validity="current", pool="binding")
+     assert with_validity.count("replacedBy") == 2 and with_validity.count("IN " + declared) == 2
+ 
+ 
+@@ -756,7 +758,7 @@ async def test_two_pools_hold_places_for_binding_chunks_that_pass_the_relevance_
+ 
+     out = await retrieve(
+         collection=adopted, query="q", embedding=np.zeros(4, dtype=np.float32),
+-        column="embedding_1024", top_k=6, use_reranker=True, candidate_pools="binding_and_other",
++        column="embedding_2048", top_k=6, use_reranker=True, candidate_pools="binding_and_other",
+     )
+ 
+     assert [(c["pool"], c["fuse_top"]) for c in calls] == [
+@@ -775,7 +777,7 @@ async def test_binding_chunks_under_the_relevance_floor_get_no_held_place(monkey
+ 
+     out = await retrieve(
+         collection=adopted, query="q", embedding=np.zeros(4, dtype=np.float32),
+-        column="embedding_1024", top_k=6, use_reranker=True, candidate_pools="binding_and_other",
++        column="embedding_2048", top_k=6, use_reranker=True, candidate_pools="binding_and_other",
+     )
+ 
+     # Only 11 passes the floor: one held place, five for the best of the rest.
+@@ -792,7 +794,7 @@ async def test_added_places_serve_the_top_k_as_ranked_and_binding_chunks_after_t
+ 
+     async def served(places):
+         out = await retrieve(
+-            collection=adopted, query="q", embedding=np.zeros(4, dtype=np.float32), column="embedding_1024",
++            collection=adopted, query="q", embedding=np.zeros(4, dtype=np.float32), column="embedding_2048",
+             top_k=6, use_reranker=True, candidate_pools="binding_and_other", binding_places=places,
+         )
+         return [h["chunk_id"] for h in out]
+@@ -811,7 +813,7 @@ async def test_two_pools_without_a_reranker_hold_places_by_the_dense_floor(monke
+ 
+     out = await retrieve(
+         collection=adopted, query="q", embedding=np.zeros(4, dtype=np.float32),
+-        column="embedding_1024", top_k=2, use_reranker=False, candidate_pools="binding_and_other",
++        column="embedding_2048", top_k=2, use_reranker=False, candidate_pools="binding_and_other",
+     )
+ 
+     # Fused order is 21, 22, 23, 11, 12. 11 is binding and above the dense floor (0.50); 12 is not.
+@@ -826,7 +828,7 @@ async def test_a_pinned_search_and_a_mixed_collection_stay_one_pool(monkeypatch,
+         return [_pooled(1, 0.03, 0.9, "binding")]
+ 
+     monkeypatch.setattr(retr_module, "_hybrid_search_sync", fake_hybrid)
+-    common = {"query": "q", "embedding": np.zeros(4, dtype=np.float32), "column": "embedding_1024",
++    common = {"query": "q", "embedding": np.zeros(4, dtype=np.float32), "column": "embedding_2048",
+               "top_k": 6, "use_reranker": False}
+ 
+     await retrieve(collection=adopted, candidate_pools="binding_and_other",
+diff --git a/tests/unit/test_ingest_experts_seed.py b/tests/unit/test_ingest_experts_seed.py
+index 9b6ef6b..7e1f638 100644
+--- a/tests/unit/test_ingest_experts_seed.py
++++ b/tests/unit/test_ingest_experts_seed.py
+@@ -146,5 +146,5 @@ def test_collections_are_registered_with_the_right_embedding() -> None:
+     """The repo default keeps the collections while the route code exists (until S6)."""
+     registry = ConfigRegistry.load(ROOT / "config")
+     for expert in EXPERT_KEYS:
+-        assert registry.embedding_for_collection(f"expert-{expert}").name == "bge-m3"
+-    assert registry.embedding_for_collection("ai-regler").name == "bge-m3"  # unchanged
++        assert registry.embedding_for_collection(f"expert-{expert}").name == "qwen3-embed-4b-d2560"
++    assert registry.embedding_for_collection("ai-regler").name == "qwen3-embed-4b-d2560"  # unchanged
+diff --git a/tests/unit/test_ingest_store.py b/tests/unit/test_ingest_store.py
+index 95dfe41..ae3d72d 100644
+--- a/tests/unit/test_ingest_store.py
++++ b/tests/unit/test_ingest_store.py
+@@ -7,13 +7,14 @@ from saga.ingest.store import resolve_column
+ 
+ @pytest.mark.parametrize("value", [
+     "embedding; DROP TABLE saga.chunks", "embedding_1024; --", "embedding_768",
++    "embedding_1024",  # retired with migration 0006 — must stay rejected, not resurrected
+ ])
+ def test_vector_column_cannot_be_an_arbitrary_sql_identifier(value):
+     with pytest.raises(ValueError, match="not allowed"):
+         resolve_column(value)
+ 
+ 
+-@pytest.mark.parametrize("dimension", [1024, 3072])
++@pytest.mark.parametrize("dimension", [2048, 3072])
+ def test_declared_physical_vector_column_is_resolved(dimension):
+     descriptor = EmbeddingDescriptor(
+         name="fixture", model="synthetic", backend="local", dimension=dimension,
+diff --git a/tests/unit/test_migrations.py b/tests/unit/test_migrations.py
+index a80f9cd..2eebd0f 100644
+--- a/tests/unit/test_migrations.py
++++ b/tests/unit/test_migrations.py
+@@ -254,6 +254,12 @@ def test_migration_union_matches_frozen_schema_sql() -> None:
+         assert expected in new, f"missing {expected}"
+     # 0005: the 0.6B collections' HNSW index is gone (the dense arm is an exact scan).
+     assert "index:chunks_embedding_1024_hnsw_idx" not in new
++    # 0006: the (by then empty) embedding_1024 column is dropped, and no live
++    # statement of the reference schema names it any more (mentions in comments are history).
++    assert "ALTER TABLE saga.chunks DROP COLUMN IF EXISTS embedding_1024;" in union
++    live_schema = "\n".join(
++        line for line in schema_sql.splitlines() if not line.lstrip().startswith("--"))
++    assert "embedding_1024" not in live_schema
+ 
+ 
+ # --------------------------------------------------------------------------
+diff --git a/tests/unit/test_model_boundary_quality.py b/tests/unit/test_model_boundary_quality.py
+index 84e0018..93dc8df 100644
+--- a/tests/unit/test_model_boundary_quality.py
++++ b/tests/unit/test_model_boundary_quality.py
+@@ -30,7 +30,7 @@ from saga.policy import embedding, reranker
+ 
+ pytestmark = pytest.mark.unit
+ 
+-DIM = 1024
++DIM = 2048
+ KEY_ENV = "SAGA_TEST_EMBED_KEY"
+ PREFIX = "Instruct: Given a question, retrieve the provisions that govern it\nQuery:"
+ RERANK_ENDPOINT = "http://rerank.test/v1/rerank"
+@@ -153,7 +153,7 @@ def _descriptor(backend: str = "openai", *, model: str = "m", normalize: bool =
+     if backend == "openai":
+         extra.setdefault("endpoint", "http://embed.test/v1")
+     return EmbeddingDescriptor(name="e", model=model, backend=backend, dimension=DIM,
+-                               column="embedding_1024", normalize=normalize, **extra)
++                               column="embedding_2048", normalize=normalize, **extra)
+ 
+ 
+ # --------------------------------------------------------------------------
+diff --git a/tests/unit/test_provision_lookup.py b/tests/unit/test_provision_lookup.py
+index 918bba4..6a5acd9 100644
+--- a/tests/unit/test_provision_lookup.py
++++ b/tests/unit/test_provision_lookup.py
+@@ -173,29 +173,29 @@ def test_a_provision_in_two_documents_of_one_act_resolves_nothing():
+ 
+ 
+ def test_off_leaves_the_hybrid_sql_unchanged_and_the_arm_carries_the_same_filters():
+-    off = retrieval.build_hybrid_sql("embedding_1024", validity="current")
++    off = retrieval.build_hybrid_sql("embedding_2048", validity="current")
+     assert "lookup" not in off
+     assert off == retrieval._HYBRID_SQL_TEMPLATE.format(
+         dense_arm=retrieval._DENSE_ARM.format(
+-            column="embedding_1024", dense_expr=retrieval._dense_expr("embedding_1024"),
++            column="embedding_2048", dense_expr=retrieval._dense_expr("embedding_2048"),
+             doc_filter=retrieval._doc_filter("document_id", filtered=False, validity="current")),
+         sparse_arm=retrieval._sparse_arm(filtered=False, validity="current", sparse_mode="all_terms"),
+-        dense_expr_c=retrieval._dense_expr("embedding_1024", "c."),
++        dense_expr_c=retrieval._dense_expr("embedding_2048", "c."),
+         lookup_arm="", lookup_union="", lookup_first="", lookup_first_f="")
+-    rrf = retrieval.build_hybrid_sql("embedding_1024", filtered=True, validity="current", lookup="rrf")
++    rrf = retrieval.build_hybrid_sql("embedding_2048", filtered=True, validity="current", lookup="rrf")
+     arm = rrf.split("lookup AS (")[1].split("),")[0]
+     assert "%(lookup_ids)s" in arm and "%(uri_parts)s" in arm and "%(as_of)s" in arm
+     assert "SELECT id AS chunk_id, rank FROM lookup" in rrf and "= ANY(%(lookup_ids)s" not in rrf
+-    pin = retrieval.build_hybrid_sql("embedding_1024", lookup="pin")
++    pin = retrieval.build_hybrid_sql("embedding_2048", lookup="pin")
+     assert "ORDER BY (chunk_id = ANY(%(lookup_ids)s::bigint[])) DESC, rrf_score DESC" in pin
+     assert "ORDER BY (f.chunk_id = ANY(%(lookup_ids)s::bigint[])) DESC, f.rrf_score DESC" in pin
+     with pytest.raises(ValueError, match="provision lookup"):
+-        retrieval.build_hybrid_sql("embedding_1024", lookup="first")
++        retrieval.build_hybrid_sql("embedding_2048", lookup="first")
+ 
+ 
+ @pytest.mark.parametrize("pool, predicate", [("binding", "IN (SELECT"), ("other", "NOT IN (SELECT")])
+ def test_with_two_pools_the_looked_up_list_stays_inside_its_pool(pool, predicate):
+-    sql = retrieval.build_hybrid_sql("embedding_1024", validity="current", pool=pool, lookup="rrf")
++    sql = retrieval.build_hybrid_sql("embedding_2048", validity="current", pool=pool, lookup="rrf")
+     arm = sql.split("lookup AS (")[1].split("),")[0]
+     assert f"c.document_id {predicate} d.id FROM saga.documents d" in arm and "'sourceType' = 'binding'" in arm
+ 
+@@ -230,7 +230,7 @@ def wired(monkeypatch):
+ def _retrieve(**kwargs):
+     return asyncio.run(retrieval.retrieve(
+         collection="ai-regler-4b", query="spørgsmål + omskrivning", embedding=np.zeros(4, np.float32),
+-        column="embedding_1024", top_k=4, use_reranker=False, **kwargs))
++        column="embedding_2048", top_k=4, use_reranker=False, **kwargs))
+ 
+ 
+ def test_off_by_default_no_lookup_and_the_search_call_is_unchanged(wired):
+diff --git a/tests/unit/test_quality_contract.py b/tests/unit/test_quality_contract.py
+index 4f9e554..21898eb 100644
+--- a/tests/unit/test_quality_contract.py
++++ b/tests/unit/test_quality_contract.py
+@@ -78,7 +78,7 @@ REAL_CONFIG = Path(__file__).resolve().parents[2] / "config"
+ QUERY_PREFIX = "Instruct: Find syntetisk kilde\nQuery: "
+ DESCRIPTOR = EmbeddingDescriptor(
+     name="fixture-embedding", model="synthetic/never-called", backend="openai",
+-    endpoint="http://embedding.invalid/v1", dimension=1024, column="embedding_1024",
++    endpoint="http://embedding.invalid/v1", dimension=2048, column="embedding_2048",
+     query_prefix=QUERY_PREFIX,
+ )
+ DEFINITION_TOKENS = [
+diff --git a/tests/unit/test_quality_failure_contracts.py b/tests/unit/test_quality_failure_contracts.py
+index dc15c8e..7a2d104 100644
+--- a/tests/unit/test_quality_failure_contracts.py
++++ b/tests/unit/test_quality_failure_contracts.py
+@@ -45,10 +45,13 @@ from saga.ingest.quality_run import QualityRejected, run_quality_ingest
+ from saga.ingest.quality_types import QualityIssue, quality_status
+ 
+ REAL_CONFIG = Path(__file__).resolve().parents[2] / "config"
+-COLLECTION = "ai-regler"  # real config binds it to a 1024-dim normalising descriptor
++COLLECTION = "ai-regler"  # the real repo config's collection name
+ DESCRIPTOR = EmbeddingDescriptor(name="fixture", model="synthetic/never-called", backend="local",
+-                                 dimension=1024, column="embedding_1024")
+-UNIT = [1.0] + [0.0] * 1023
++                                 dimension=2560, column="embedding_2560")
++# Synthetic descriptor, but the WIDTH matches the repo binding for ai-regler
++# (qwen3-embed-4b-d2560): the CLI's audit path resolves the descriptor through --config-dir,
++# so only matching-width snapshot vectors are judged intact ("unverified", not "fail").
++UNIT = [1.0] + [0.0] * 2559
+ ABSENT = object()  # key omitted from the record
+ 
+ 
+@@ -294,9 +297,9 @@ def test_intact_export_with_valid_vectors_is_still_unverified(scope: str, extra:
+     ("vector", "code"),
+     [
+         ([1.0, 0.0, 0.0], "dimension_mismatch"),
+-        ([math.nan] + [0.0] * 1023, "non_finite"),
+-        ([2.0] + [0.0] * 1023, "not_normalized"),
+-        ([0.0] * 1024, "zero_norm"),
++        ([math.nan] + [0.0] * 2559, "non_finite"),
++        ([2.0] + [0.0] * 2559, "not_normalized"),
++        ([0.0] * 2560, "zero_norm"),
+         (None, "non_numeric"),
+         ("[1.0, 0.0]", "non_numeric"),
+     ],
+@@ -314,7 +317,7 @@ def test_corrupt_vector_is_not_downgraded_to_unavailable_when_another_chunk_lack
+     spans = chunk_spans(HTML_TEXT, target_tokens=48, overlap_tokens=0)
+     assert len(spans) >= 2
+     intact = _document(HTML_TEXT, spans, [UNIT] * len(spans), uri=HTML_URI, source_kind="binding")
+-    corrupt = _document(HTML_TEXT, spans, [[math.nan] * 1024] + [ABSENT] * (len(spans) - 1),
++    corrupt = _document(HTML_TEXT, spans, [[math.nan] * 2560] + [ABSENT] * (len(spans) - 1),
+                         uri=HTML_URI, source_kind="binding")
+ 
+     control = audit_export(_export(intact), DESCRIPTOR).as_dict()
+diff --git a/tests/unit/test_quality_report.py b/tests/unit/test_quality_report.py
+index 1fe1d69..5b7117a 100644
+--- a/tests/unit/test_quality_report.py
++++ b/tests/unit/test_quality_report.py
+@@ -88,7 +88,7 @@ def test_legacy_retrieval_sample_is_unverified_and_report_contains_no_source_tex
+               "documents": [{"source": "web", "source_uri": "fixture://old", "source_kind": "unknown",
+                              "chunks": [{"text": text, "metadata": {}}]}]}
+     descriptor = EmbeddingDescriptor(name="fixture", model="fixture", backend="local",
+-                                     dimension=1024, column="embedding_1024")
++                                     dimension=2048, column="embedding_2048")
+     result = audit_export(export, descriptor)
+     assert result.status() == "unverified"
+     data = result.as_dict()
+diff --git a/tests/unit/test_query_instruction_consumers.py b/tests/unit/test_query_instruction_consumers.py
+index 007206b..37e2d04 100644
+--- a/tests/unit/test_query_instruction_consumers.py
++++ b/tests/unit/test_query_instruction_consumers.py
+@@ -27,7 +27,7 @@ PREFIX = ("Instruct: Givet et juridisk spørgsmål eller en sagsbeskrivelse, fin
+           "EU-retsakter og myndighedsvejledninger, der besvarer det\nQuery:")
+ QUESTION = "Må en kommune bruge AI til at træffe afgørelser om borgere?"
+ COLLECTION = "ai-regler-4b"
+-FOUR_B = ("qwen3-embed-4b-d1024", "qwen3-embed-4b-d2048", "qwen3-embed-4b-d2560")
++FOUR_B = ("qwen3-embed-4b-d2048", "qwen3-embed-4b-d2560")
+ # digest_json of the qwen3-embed-4b-d2560 descriptor without query_prefix: the descriptor part of the
+ # ingest model fingerprint (quality_run: descriptor.model_dump(exclude={"query_prefix"})).
+ FINGERPRINT_DESCRIPTOR = "53bed789496a9280ae8d76b2ec00ac6b2738ef43ddd24564d918738a4431d407"
+diff --git a/tests/unit/test_segment_consumer_quality.py b/tests/unit/test_segment_consumer_quality.py
+index 584e500..c54fac2 100644
+--- a/tests/unit/test_segment_consumer_quality.py
++++ b/tests/unit/test_segment_consumer_quality.py
+@@ -57,7 +57,7 @@ REAL_CONFIG = Path(__file__).resolve().parents[2] / "config"
+ QUERY_PREFIX = "Instruct: Find syntetisk kilde\nQuery: "
+ DESCRIPTOR = EmbeddingDescriptor(
+     name="fixture-embedding", model="synthetic/never-called", backend="openai",
+-    endpoint="http://embedding.invalid/v1", dimension=1024, column="embedding_1024",
++    endpoint="http://embedding.invalid/v1", dimension=2048, column="embedding_2048",
+     query_prefix=QUERY_PREFIX,
+ )
+ # Whitespace pre-tokenizer splits (\w+ | punctuation runs) of the authored literals.
+diff --git a/tests/unit/test_sparse_mode.py b/tests/unit/test_sparse_mode.py
+index f8a9608..585b924 100644
+--- a/tests/unit/test_sparse_mode.py
++++ b/tests/unit/test_sparse_mode.py
+@@ -15,16 +15,19 @@ import saga.gateway.retrieval as retr_module
+ from saga.gateway.config import Settings, settings
+ from saga.gateway.retrieval import SPARSE_MODES, build_hybrid_sql, build_sparse_sql
+ 
+-# sha256 of build_hybrid_sql(column, filtered=, validity=) at 7c592fb, before the sparse mode existed.
+-# The 3072 column was then compared through a halfvec cast, now the explicit opt-in (halfvec=True);
+-# its default SQL compares at float32 (tests/unit/test_gateway_retrieval.py).
++# sha256 of build_hybrid_sql(column, filtered=, validity=) — pinned when the sparse mode was added
++# (7c592fb, before the setting existed). The 3072 column was then compared through a halfvec cast, now
++# the explicit opt-in (halfvec=True); its default SQL compares at float32 (tests/unit/test_gateway_retrieval.py).
++# The 1024-keyed rows became 2048-keyed when migration 0006 retired embedding_2048: the SQL is byte-identical
++# apart from the column name, so the rows were re-pinned rather than dropped (reproduce the method with the
++# 3072 rows, which are untouched and still hash their 7c592fb values).
+ _BEFORE = {
+-    ("embedding_1024", False, "off"): "16543b497fbf25ad8ea3f3f3f329976cf4e42e929e7072c90ad95736377443cc",
+-    ("embedding_1024", False, "current"): "0c0e374677be2b06e424b751b25fdc9659facf2399bf4ef3a5dc6e6e6d290de9",
+-    ("embedding_1024", False, "current_adopted"): "9fdef1150ba2738fa3010d55298ea5a986b92a85e8e86e0c514bc71afcedd156",
+-    ("embedding_1024", True, "off"): "87284f91feb29f6958a7b636238d0f81c8048089d306397a1e5c102b0f48eaae",
+-    ("embedding_1024", True, "current"): "338385aa137b1e790c5f0a33550f22edd226e1844e06c719ff6a641e4a862c66",
+-    ("embedding_1024", True, "current_adopted"): "911e26cf8b993fa742628d10828ae257c6624e5a0a48f21a6c4b1b3b40e10632",
++    ("embedding_2048", False, "off"): "e51e04ac05dcc43ae3bc47e36fb294c042cc2c33d63f8c3534f4d5908ae90e56",
++    ("embedding_2048", False, "current"): "8be9bb682433fb20a5a84909c58d559f7aa30164ed6caf19acd43163b95d3599",
++    ("embedding_2048", False, "current_adopted"): "96961aea2579e7bb1cb4e4c27d48d3a7d06df11c7c1414808f60c956300bfc61",
++    ("embedding_2048", True, "off"): "6048381b0cb066ac113f73db9de20ef66b193ff9946bc47dc12e6c5b7021907f",
++    ("embedding_2048", True, "current"): "7688a75ecb9bb59a33dd750a4a08a48753668d5aa26405c69d81ef9d075cc2dd",
++    ("embedding_2048", True, "current_adopted"): "3c6b4fc113cff8b42c4ad94dfff6242d6f252f57b2b7fceaf1a09f6cf85989f6",
+     ("embedding_3072", False, "off"): "a88fd862e73ac342aac050a562c0d0545010709cc6dac96c9dda519c0356dded",
+     ("embedding_3072", False, "current"): "e19c63d7c284b7ffd78f60c6731134046e7d73d8c8d841201185a5301fc50632",
+     ("embedding_3072", False, "current_adopted"): "8c6303ed16420b5c7b8faa7c2ddaf8d5079d16f52b7903b7775eb760500f23d0",
+@@ -51,8 +54,8 @@ def test_the_default_mode_reproduces_the_sql_byte_for_byte(column, filtered, val
+ 
+ @pytest.mark.parametrize("validity", ["off", "current", "current_adopted"])
+ def test_any_terms_changes_only_the_sparse_tsquery(validity):
+-    default = build_hybrid_sql("embedding_1024", validity=validity)
+-    variant = build_hybrid_sql("embedding_1024", validity=validity, sparse_mode="any_terms")
++    default = build_hybrid_sql("embedding_2048", validity=validity)
++    variant = build_hybrid_sql("embedding_2048", validity=validity, sparse_mode="any_terms")
+     old = "plainto_tsquery('danish', %(query)s)"
+     assert default.count(old) == 1 and old not in variant
+     head, tail = variant.split("FROM saga.chunks c, ", 1)
+@@ -71,13 +74,13 @@ def test_user_text_is_only_ever_a_bind_parameter():
+             "collection", "query", "sparse_top_n", "sparse_max_terms", "as_of"}
+         assert "{" not in sql and "}" not in sql
+     with pytest.raises(ValueError, match="sparse mode"):
+-        build_hybrid_sql("embedding_1024", sparse_mode="'; DROP TABLE saga.chunks; --")
++        build_hybrid_sql("embedding_2048", sparse_mode="'; DROP TABLE saga.chunks; --")
+ 
+ 
+ def test_the_standalone_arm_is_the_arm_of_the_hybrid_sql():
+     for mode in SPARSE_MODES:
+         arm = build_sparse_sql(validity="current", sparse_mode=mode).split("WITH sparse AS (\n    ", 1)[1].split("\n)\n")[0]
+-        assert arm in build_hybrid_sql("embedding_1024", validity="current", sparse_mode=mode)
++        assert arm in build_hybrid_sql("embedding_2048", validity="current", sparse_mode=mode)
+ 
+ 
+ @pytest.mark.parametrize("mode", SPARSE_MODES)
+@@ -113,13 +116,13 @@ def test_the_search_binds_the_cap_only_in_any_terms_mode(monkeypatch, mode):
+     monkeypatch.setattr(settings, "retrieval_sparse_mode", mode)
+     monkeypatch.setattr(settings, "retrieval_sparse_max_terms", 7)
+     retr_module._hybrid_search_sync(collection="c", query="q", embedding=np.zeros(1024, np.float32),
+-                                    column="embedding_1024", fuse_top=6)
++                                    column="embedding_2048", fuse_top=6)
+     keys = {"collection", "query", "embedding", "dense_top_n", "sparse_top_n", "rrf_k", "fuse_top"}
+     if mode == "all_terms":
+         assert set(seen["params"]) == keys
+     else:
+         assert set(seen["params"]) == keys | {"sparse_max_terms"} and seen["params"]["sparse_max_terms"] == 7
+-    assert seen["sql"] == build_hybrid_sql("embedding_1024", sparse_mode=mode)
++    assert seen["sql"] == build_hybrid_sql("embedding_2048", sparse_mode=mode)
+ 
+ 
+ def test_the_settings_read_the_environment(monkeypatch):
+diff --git a/tests/unit/test_vector_quality.py b/tests/unit/test_vector_quality.py
+index f530ab5..1865163 100644
+--- a/tests/unit/test_vector_quality.py
++++ b/tests/unit/test_vector_quality.py
+@@ -22,7 +22,7 @@ from saga.policy.embedding import _finalize, _parse_openai_response
+ 
+ pytestmark = pytest.mark.unit
+ 
+-DIM = 1024
++DIM = 2048
+ COLLECTION = "ai-regler"
+ REVISION = "rev-2026-11-18"
+ 
+@@ -30,7 +30,7 @@ REVISION = "rev-2026-11-18"
+ def _descriptor(*, normalize: bool = True) -> EmbeddingDescriptor:
+     return EmbeddingDescriptor(
+         name="e", model="m", backend="openai", endpoint="http://embed.test/v1",
+-        dimension=DIM, column="embedding_1024", normalize=normalize,
++        dimension=DIM, column="embedding_2048", normalize=normalize,
+     )
+ 
+ 

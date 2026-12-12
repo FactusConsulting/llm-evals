@@ -1,0 +1,652 @@
+diff --git a/.github/workflows/auto-release.yml b/.github/workflows/auto-release.yml
+index a8033fa..60553c7 100644
+--- a/.github/workflows/auto-release.yml
++++ b/.github/workflows/auto-release.yml
+@@ -2,11 +2,19 @@ name: auto-release
+ 
+ # Ship every ccusage bump without a manual tag.
+ #
+-# Renovate bumps CCUSAGE_VERSION in a PR. Once it lands on main, this workflow
+-# takes the next patch version after the newest v* tag, pushes that tag and
+-# runs release.yml. release.yml builds the tarball, publishes the Chocolatey
+-# feed and opens the homebrew-tap PR. Installed machines then pick the new
+-# ccusage up on their next `choco upgrade` / `brew upgrade`.
++# A bump to CCUSAGE_VERSION reaches main by one of two producers, and each
++# path ends in this workflow:
++#   * ccusage-watch.yml (primary): its hourly npm check commits the bump
++#     straight to main, then dispatches this workflow. A GITHUB_TOKEN push
++#     cannot fire the `push` trigger below (GitHub's recursion guard), so the
++#     explicit dispatch is what runs it.
++#   * Renovate (backstop): opens a PR; the merged push DOES fire the `push`
++#     trigger, because Renovate pushes with its own App token.
++# Either way, this workflow takes the next patch version after the newest v*
++# tag, pushes that tag and runs release.yml. release.yml builds the tarball,
++# publishes the Chocolatey feed and opens the homebrew-tap PR. Installed
++# machines then pick the new ccusage up on their next `choco upgrade` /
++# `brew upgrade`.
+ #
+ # release.yml is called directly rather than through the tag. A tag pushed with
+ # GITHUB_TOKEN does not trigger other workflows, so the `push: tags` route would
+diff --git a/.github/workflows/ccusage-watch.yml b/.github/workflows/ccusage-watch.yml
+new file mode 100644
+index 0000000..3b846ef
+--- /dev/null
++++ b/.github/workflows/ccusage-watch.yml
+@@ -0,0 +1,159 @@
++name: ccusage-watch
++
++# Keep token-usage on the newest ccusage, on its own.
++#
++# `CCUSAGE_VERSION` pins the ccusage every channel installs. This workflow
++# polls npm hourly for ccusage's `latest` dist-tag (scripts/ccusage_latest.py,
++# unit-tested in scripts/test_ccusage_latest.py). When the pin on main is
++# strictly older, it commits the bump straight to main — the one class of
++# bot-written commits to main AGENTS.md's Git-safety rule allows (version
++# bumps) — and then dispatches auto-release.yml, which tags the next patch
++# version and runs release.yml: GitHub Release, Chocolatey feed, Homebrew tap
++# PR. So every ccusage release turns into a token-usage release without a
++# human in the loop.
++#
++# Why commit straight to main, and why a dispatch instead of waiting for
++# the push trigger?
++#   * Only the bump on main carries the new pin into the release tag.
++#   * A push made with GITHUB_TOKEN does not fire other workflows (GitHub's
++#     recursion guard; only workflow_dispatch / repository_dispatch are
++#     exempt), so auto-release.yml's `push: paths [CCUSAGE_VERSION]` trigger
++#     cannot see this commit — hence `gh workflow run auto-release.yml`.
++#   * Renovate's CCUSAGE_VERSION PR (renovate.json) stays as the manual
++#     backstop: Renovate pushes with its own App token, so when this watcher
++#     is unavailable, merging its PR still fires the normal push trigger.
++#
++# Main must allow pushes from github-actions[bot]; if branch protection
++# rejects the bump commit, this workflow fails visibly (or warns on the
++# rejected push) and the Renovate backstop still works. The :17 cron sits
++# just off the top of the hour, away from GitHub's cron pileup.
++
++on:
++  schedule:
++    - cron: "17 * * * *"
++  workflow_dispatch:
++
++concurrency:
++  # Never two watchers at once: racing bumps could interleave commits and
++  # dispatches. The running one either ships the newest version already or
++  # the next run picks it up.
++  group: ccusage-watch
++  cancel-in-progress: false
++
++jobs:
++  check:
++    name: npm latest ccusage vs pinned
++    runs-on: arc-runner-public
++    timeout-minutes: 10
++    permissions:
++      contents: read
++    outputs:
++      status: ${{ steps.check.outputs.status }}
++      pinned: ${{ steps.check.outputs.pinned }}
++      latest: ${{ steps.check.outputs.latest }}
++    steps:
++      - uses: actions/checkout@v7
++
++      # Exit 2 (network/npm/pin problems) fails the step and therefore the
++      # job — a check that cannot distinguish "checked, current" from "could
++      # not check" would silently strand the pin.
++      - name: Compare pinned version with npm latest
++        id: check
++        run: |
++          set -euo pipefail
++          python3 scripts/ccusage_latest.py --github-output
++
++      - name: Verdict
++        run: |
++          case "${{ steps.check.outputs.status }}" in
++            current)
++              echo "pinned ccusage ${{ steps.check.outputs.pinned }} equals npm latest — nothing to do." ;;
++            outdated)
++              echo "npm has ccusage ${{ steps.check.outputs.latest }} (pin: ${{ steps.check.outputs.pinned }}) — bumping and releasing." ;;
++            pinned-ahead)
++              echo "::warning::pin (${{ steps.check.outputs.pinned }}) is ahead of npm latest (${{ steps.check.outputs.latest }}) — was an upstream release unpublished? Never downgrading." ;;
++          esac
++
++  bump:
++    # Only when npm is strictly newer. 'pinned-ahead' never lands here: the
++    # watcher does not downgrade.
++    name: bump CCUSAGE_VERSION + release
++    needs: check
++    if: needs.check.outputs.status == 'outdated'
++    runs-on: arc-runner-public
++    timeout-minutes: 20
++    permissions:
++      contents: write   # commit the bump to main
++      actions: write    # dispatch auto-release.yml
++    steps:
++      - uses: actions/checkout@v7
++
++      - name: Install gh CLI
++        # The ARC runner image ships without the GitHub CLI.
++        run: |
++          set -euo pipefail
++          if command -v gh >/dev/null 2>&1; then exit 0; fi
++          GH_VERSION="2.103.3"
++          curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/gh.tar.gz \
++            "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz"
++          tar -xzf /tmp/gh.tar.gz -C /tmp
++          mkdir -p "$HOME/.local/bin"
++          mv "/tmp/gh_${GH_VERSION}_linux_amd64/bin/gh" "$HOME/.local/bin/gh"
++          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
++
++      # check and bump are separate jobs, so main may have moved between them
++      # (someone merged the Renovate backstop PR). Decide against a fresh
++      # checkout so the bump can never win a stale race, and never downgrade.
++      - name: Re-check on fresh main
++        id: recheck
++        run: |
++          set -euo pipefail
++          # The bump commits straight to main, so refuse any other ref.
++          # Schedule runs are always on the default branch, but a manual
++          # workflow_dispatch can select a feature branch whose whole tree
++          # `git push origin HEAD:main` would then land on main.
++          if [ "${{ github.ref_name }}" != "main" ]; then
++            echo "::error::refusing to bump: this run is on ref '${{ github.ref_name }}', not main — dispatch ccusage-watch from main."
++            exit 1
++          fi
++          python3 scripts/ccusage_latest.py --github-output
++
++      - name: Commit the bump to main
++        if: steps.recheck.outputs.status == 'outdated'
++        id: commit
++        env:
++          LATEST: ${{ steps.recheck.outputs.latest }}
++          PINNED: ${{ steps.recheck.outputs.pinned }}
++        run: |
++          set -euo pipefail
++          printf '%s\n' "$LATEST" > CCUSAGE_VERSION
++          git config user.name  "github-actions[bot]"
++          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
++          git add CCUSAGE_VERSION
++          git commit \
++            -m "chore(deps): update dependency ccusage to v$LATEST" \
++            -m "Automated by the ccusage-watch hourly npm check (was v$PINNED); auto-release.yml tags the next patch release."
++          # checkout actions leave HEAD detached (we run from a schedule/
++          # dispatch event SHA), so push HEAD explicitly — `git push origin
++          # main` would fail with "src refspec main does not match any".
++          if git push origin HEAD:main; then
++            echo "pushed=true" >> "$GITHUB_OUTPUT"
++            echo "pushed ccusage@$LATEST to main"
++          else
++            echo "::warning::push to main rejected — a concurrent bump/merge won the race, or branch protection blocks github-actions[bot]. The Renovate backstop and the next hourly run reconcile; check branch protection if this keeps happening."
++            echo "pushed=false" >> "$GITHUB_OUTPUT"
++          fi
++
++      - name: Dispatch auto-release
++        # The tag push, release build, Chocolatey feed and homebrew-tap PR
++        # all happen there. GITHUB_TOKEN can fire workflow_dispatch, which
++        # is exactly why this is a dispatch and not a wait for on:push.
++        if: steps.commit.outputs.pushed == 'true'
++        env:
++          GH_TOKEN: ${{ github.token }}
++        run: |
++          set -euo pipefail
++          gh workflow run auto-release.yml --repo "$GITHUB_REPOSITORY" --ref main
++          sleep 5
++          echo "auto-release runs (newest first):"
++          gh run list --workflow auto-release.yml --repo "$GITHUB_REPOSITORY" --limit 1
+diff --git a/AGENTS.md b/AGENTS.md
+index 528eb08..bb7b9ab 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -73,6 +73,33 @@ source pointing here, so a chart change is reviewed here and rolled out there.
+ 
+ When in doubt, ask before adding a new top-level directory.
+ 
++## ccusage bumps & releases
++
++`CCUSAGE_VERSION` at the repo root is the single pin every channel derives its
++ccusage version from (installers at install time, Chocolatey/Homebrew from the
++tagged release, Nix at evaluation time). Every upstream ccusage release is
++meant to become a token-usage release without a human:
++
++- `.github/workflows/ccusage-watch.yml` (hourly) asks npm for ccusage's
++  `latest` dist-tag via `scripts/ccusage_latest.py` and compares with the pin
++  on `main`. If npm is strictly newer, it commits the bump straight to `main`
++  — the exact version-bump exception to the Git-safety rule below — and then
++  dispatches `auto-release.yml`, which tags the next patch version and runs
++  `release.yml` (GitHub Release, Chocolatey feed, Homebrew tap PR). It
++  dispatches because a `GITHUB_TOKEN` push cannot fire `push`-triggered
++  workflows (GitHub's recursion guard).
++- `pinned-ahead` (npm's latest *older* than the pin — an upstream release
++  unpublished) is reported and ignored; the watcher never downgrades. Anything
++  that is not a plain `x.y.z` on either side fails the run loudly instead of
++  half-parsing.
++- Renovate's `CCUSAGE_VERSION` manager stays as the manual backstop: if the
++  watcher is down (or GitHub paused the schedule after ~60 repo-inactive
++  days — bump commits themselves keep an active repo exempt), merging
++  Renovate's PR still fires `auto-release.yml` normally. A manual
++  `workflow_dispatch` on `ccusage-watch.yml` reconciles at once.
++- Machines pick the new pin up on `choco upgrade` / `brew upgrade`; Nix
++  users on `nix flake update`.
++
+ ## Conventions
+ 
+ - Shim language: Python 3.10+. Single file under `shim/`, no package layout
+@@ -98,8 +125,11 @@ install's venv python, or any Python with `requests`), wired into CI via
+ `.github/workflows/test.yml`. It guards the span attributes —
+ `usageDetails`/no cost, ids, native fields, `_project_label` — and the
+ comparison with what Langfuse holds (only the difference ships, legacy and
+-duplicate rows count once). The same workflow runs `nix flake check` and
+-`nix run . -- --version` against the committed `flake.lock`. The
++duplicate rows count once). The `scripts/` helpers are covered the same way:
++`test_ccusage_latest.py` guards the watcher's npm comparison (strict `x.y.z`,
++refused downgrades, retry/error paths) and `test_ccusage_release_notes.py`
++the upstream release-note summary. The same workflow runs `nix flake check`
++and `nix run . -- --version` against the committed `flake.lock`. The
+ installers have no automated tests yet; validate those manually on each target
+ OS before merging.
+ 
+diff --git a/CCUSAGE_VERSION b/CCUSAGE_VERSION
+index 169053b..42ee6ac 100644
+--- a/CCUSAGE_VERSION
++++ b/CCUSAGE_VERSION
+@@ -1 +1 @@
+-20.0.49
++20.1.3
+diff --git a/docs/design.md b/docs/design.md
+index 7c7fdb1..2bd1ea0 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -70,8 +70,29 @@ half-empty observation per day per source.
+ ## Versioning & releases
+ 
+ `CCUSAGE_VERSION` at the repo root is the single source of truth for the pinned
+-upstream ccusage version. Renovate opens a PR when a new ccusage is published.
+-Once that PR is merged, `.github/workflows/auto-release.yml` pushes the next patch tag
+-and runs `release.yml`, which builds the tarball, publishes the Chocolatey feed,
+-and opens the Homebrew formula PR. Other changes are still released by pushing a
+-`v*` tag by hand.
++upstream ccusage version; every channel derives its pin from that one file (the
++installers at install time, Chocolatey and Homebrew from the tagged release,
++Nix at evaluation time). Every ccusage release is meant to become a token-usage
++release without a human in the loop:
++
++1. `ccusage-watch.yml` runs hourly, resolves npm's `latest` dist-tag with
++   `scripts/ccusage_latest.py`, and if the pin on main is strictly older, it
++   commits the bump straight to main and dispatches `auto-release.yml`. A
++   `GITHUB_TOKEN` push cannot fire workflow triggers (GitHub's recursion guard),
++   so the dispatch — not the push — wakes the release path. Renovate's
++   `CCUSAGE_VERSION` PR (`renovate.json`) is the manual backstop when the
++   watcher is down; a merged backstop PR fires the normal `push` trigger,
++   because Renovate pushes with its own App token.
++2. `auto-release.yml` pushes the next patch tag after the newest `v*` and runs
++   `release.yml`, which builds the tarball, publishes the Chocolatey feed,
++   and opens the Homebrew formula PR.
++
++Machines pick the new ccusage up on their next `choco upgrade` / `brew
++upgrade`; Nix flake users on `nix flake update`. Two guards keep the watcher
++honest: it never downgrades (`pinned-ahead` — npm unpublishing a bad release —
++is reported and ignored), and it refuses any version that is not a plain
++`x.y.z` on either side, failing loudly rather than half-parsing. If an
++upstream release changes the JSON the shim parses, the release still ships;
++the hourly ship log and `token-usage --self-test` surface the breakage, and a
++manual follow-up can pin back until the shim adapts. Other changes are still
++released by pushing a `v*` tag by hand.
+diff --git a/docs/setup.md b/docs/setup.md
+index 4c18684..d3138f9 100644
+--- a/docs/setup.md
++++ b/docs/setup.md
+@@ -8,7 +8,12 @@ a `.env` and start the timer.
+ ## Install
+ 
+ All channels pin the same upstream ccusage via `CCUSAGE_VERSION` at the repo
+-root (Renovate bumps it; merging the bump cuts the next release).
++root. An hourly GitHub Actions check (`ccusage-watch.yml`) replants the pin —
++and cuts a matching token-usage release through the Chocolatey feed, the
++Homebrew tap and the flake — roughly within an hour of npm publishing a new
++ccusage. Renovate's `CCUSAGE_VERSION` PR survives as a manual backstop. A
++machine therefore stays on the newest ccusage by upgrading its token-usage
++package (`choco upgrade` / `brew upgrade`; Nix users run `nix flake update`).
+ 
+ ### Chocolatey (Windows)
+ 
+diff --git a/renovate.json b/renovate.json
+index 7632139..09ed437 100644
+--- a/renovate.json
++++ b/renovate.json
+@@ -5,7 +5,7 @@
+   ],
+   "customManagers": [
+     {
+-      "description": "Bump the upstream ccusage npm version pinned in CCUSAGE_VERSION. The same file is read by installers/windows/install.ps1, installers/ubuntu/install.sh, the Chocolatey package, the Homebrew formula and the Nix flake — one PR per upstream release fans out to all five.",
++      "description": "Manual BACKSTOP for the ccusage npm pin in CCUSAGE_VERSION. The primary owner is .github/workflows/ccusage-watch.yml: hourly it compares the pin with npm's `latest`, commits the bump to main itself and auto-releases. Renovate's PRs therefore only matter when the watcher is unavailable (broken runner, or GitHub disabled the schedule after ~60 repo-inactive days) — merging one still releases via auto-release.yml's push trigger, because Renovate pushes with its own App token. The same file is read by installers/windows/install.ps1, installers/ubuntu/install.sh, the Chocolatey package, the Homebrew formula and the Nix flake — one merge fans out to all five.",
+       "customType": "regex",
+       "managerFilePatterns": [
+         "/^CCUSAGE_VERSION$/"
+diff --git a/scripts/ccusage_latest.py b/scripts/ccusage_latest.py
+new file mode 100644
+index 0000000..e482672
+--- /dev/null
++++ b/scripts/ccusage_latest.py
+@@ -0,0 +1,151 @@
++#!/usr/bin/env python3
++"""Resolve the newest ccusage on npm and compare it with the pinned one.
++
++    ccusage_latest.py [--pinned-file CCUSAGE_VERSION] [--json] [--github-output]
++
++The npm side is the package's `latest` dist-tag. The pin side is the
++CCUSAGE_VERSION file every channel derives from (Chocolatey, Homebrew, Nix and
++the plain installers). Default output, one fact per line:
++
++    pinned:  20.0.49
++    latest:  20.1.3
++    status:  outdated
++
++`status` is one of:
++
++    current       pin == npm latest; nothing to do
++    outdated      npm latest is strictly newer; ccusage-watch bumps + releases
++    pinned-ahead  npm latest is OLDER than the pin (a bad upstream release
++                  unpublished, a dist-tag rolled back) — never auto-downgrade
++
++--json prints the same three facts as one JSON object. --github-output
++additionally appends status=/pinned=/latest= to the file named by $GITHUB_OUTPUT
++(ccusage-watch.yml's steps read them).
++
++Strictness is deliberate: only a plain x.y.z counts anywhere. If the pin file
++or the npm dist-tag carries anything else (leading v, prerelease suffix,
++junk), that is an ERROR — exit 2 — never a silent "current" and never a
++half-parsed version. An hourly check that cannot tell "checked, up to date"
++from "could not check" is worse than no check.
++
++Exit codes: 0 the comparison ran (any status), 2 it could not (network, npm
++payload, pin file, missing GITHUB_OUTPUT).
++
++Standard library only; the runners have python3 and nothing else.
++"""
++
++from __future__ import annotations
++
++import argparse
++import json
++import os
++import re
++import sys
++import time
++import urllib.request
++
++DIST_TAGS_URL = "https://registry.npmjs.org/-/package/ccusage/dist-tags"
++FETCH_ATTEMPTS = 3
++FETCH_BACKOFF_SECONDS = 2
++
++CURRENT, OUTDATED, PINNED_AHEAD = "current", "outdated", "pinned-ahead"
++
++_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
++
++
++def parse_version(text: str) -> tuple[int, int, int]:
++    """Strict `x.y.z` — no leading v, no prerelease, no build suffix.
++
++    Anything else raises ValueError: a watcher that half-parses versions is
++    how a downgrade slips through.
++    """
++    if not _VERSION_RE.match(text):
++        raise ValueError(f"not a plain x.y.z version: {text!r}")
++    major, minor, patch = text.split(".")
++    return int(major), int(minor), int(patch)
++
++
++def fetch_latest() -> str:
++    """npm's `latest` dist-tag for ccusage, with a couple of retries."""
++    for attempt in range(1, FETCH_ATTEMPTS + 1):
++        try:
++            req = urllib.request.Request(
++                DIST_TAGS_URL, headers={"Accept": "application/json"})
++            with urllib.request.urlopen(req, timeout=30) as resp:
++                tags = json.load(resp)
++            latest = (tags or {}).get("latest")
++            if not isinstance(latest, str) or not latest:
++                raise ValueError(f"no usable `latest` in npm payload: {tags!r}")
++            return latest
++        except Exception as exc:
++            if attempt == FETCH_ATTEMPTS:
++                raise OSError(
++                    f"npm dist-tags unreachable after {attempt} attempts: {exc}"
++                ) from exc
++            print(f"npm fetch attempt {attempt}/{FETCH_ATTEMPTS} failed "
++                  f"({exc}); retrying", file=sys.stderr)
++            time.sleep(FETCH_BACKOFF_SECONDS)
++    raise AssertionError("unreachable")  # the loop returns or raises
++
++
++def compare(pinned: str, latest: str) -> str:
++    """Classify the pin against npm's latest; ValueError on unparseable input."""
++    try:
++        pin = parse_version(pinned)
++    except ValueError as exc:
++        raise ValueError(f"pinned ccusage is {exc}") from None
++    try:
++        new = parse_version(latest)
++    except ValueError as exc:
++        raise ValueError(f"npm latest ccusage is {exc}") from None
++    if new > pin:
++        return OUTDATED
++    if new < pin:
++        return PINNED_AHEAD
++    return CURRENT
++
++
++def main(argv: list[str] | None = None) -> int:
++    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
++    ap.add_argument("--pinned-file", default="CCUSAGE_VERSION",
++                    help="path to the pinned version file "
++                         "(default: CCUSAGE_VERSION in the working directory)")
++    ap.add_argument("--json", action="store_true",
++                    help="print the result as a single JSON object")
++    ap.add_argument("--github-output", action="store_true",
++                    help="also append status=/pinned=/latest= to the file "
++                         "named by $GITHUB_OUTPUT")
++    args = ap.parse_args(argv)
++
++    try:
++        with open(args.pinned_file, encoding="utf-8") as fh:
++            pinned = fh.read().strip()
++        latest = fetch_latest()
++        status = compare(pinned, latest)
++    except (OSError, ValueError) as exc:
++        print(f"::error::{exc}", file=sys.stderr)
++        return 2
++
++    if args.json:
++        print(json.dumps({"pinned": pinned, "latest": latest, "status": status}))
++    else:
++        print(f"pinned:  {pinned}")
++        print(f"latest:  {latest}")
++        print(f"status:  {status}")
++
++    if args.github_output:
++        out_file = os.environ.get("GITHUB_OUTPUT")
++        if not out_file:
++            print("::error::--github-output given but GITHUB_OUTPUT is unset — "
++                  "only meaningful inside a GitHub Actions step", file=sys.stderr)
++            return 2
++        with open(out_file, "a", encoding="utf-8") as fh:
++            for key, value in (("pinned", pinned),
++                               ("latest", latest),
++                               ("status", status)):
++                fh.write(f"{key}={value}\n")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/scripts/test_ccusage_latest.py b/scripts/test_ccusage_latest.py
+new file mode 100644
+index 0000000..e3b4632
+--- /dev/null
++++ b/scripts/test_ccusage_latest.py
+@@ -0,0 +1,166 @@
++"""Tests for scripts/ccusage_latest.py (no network: urlopen is stubbed)."""
++
++import importlib.util
++import json
++import pathlib
++
++import pytest
++
++_spec = importlib.util.spec_from_file_location(
++    "ccusage_latest", pathlib.Path(__file__).with_name("ccusage_latest.py"))
++latest = importlib.util.module_from_spec(_spec)
++_spec.loader.exec_module(latest)
++
++
++class _Response:
++    """Just enough of urlopen()'s context manager for json.load()."""
++
++    def __init__(self, body: bytes):
++        self._body = body
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *exc):
++        return False
++
++    def read(self):
++        return self._body
++
++
++@pytest.fixture(autouse=True)
++def _no_sleep(monkeypatch):
++    # fetch_latest() backs off with time.sleep(); the retry tests must not.
++    monkeypatch.setattr(latest.time, "sleep", lambda seconds: None)
++
++
++def _serve(monkeypatch, replies):
++    """Serve the given dict payloads (json.dumps'd) or raise the Exceptions.
++
++    The last item repeats forever, so a bare payload fails nothing (it is
++    served every attempt), [err] fails every attempt, and [err, payload]
++    describes a transient blip that clears on the retry.
++    """
++    seq = list(replies) if isinstance(replies, (list, tuple)) else [replies]
++
++    def urlopen(req, timeout=None):
++        item = seq.pop(0) if len(seq) > 1 else seq[0]
++        if isinstance(item, Exception):
++            raise item
++        return _Response(json.dumps(item).encode())
++
++    monkeypatch.setattr(latest.urllib.request, "urlopen", urlopen)
++
++
++def _pin(tmp_path, text="20.0.49\n"):
++    path = tmp_path / "CCUSAGE_VERSION"
++    path.write_text(text)
++    return str(path)
++
++
++def test_parse_version():
++    assert latest.parse_version("20.1.3") == (20, 1, 3)
++    for bad in ("v20.1.3", "20.1", "20.1.3-rc.1", "20.1.3.4", "", " 20.1.3"):
++        with pytest.raises(ValueError):
++            latest.parse_version(bad)
++
++
++def test_compare_all_three_statuses():
++    assert latest.compare("20.0.49", "20.1.3") == "outdated"
++    assert latest.compare("20.0.49", "20.0.50") == "outdated"
++    assert latest.compare("20.1.3", "20.1.3") == "current"
++    assert latest.compare("20.1.3", "20.0.49") == "pinned-ahead"
++    # Numeric comparison, not lexicographic: 20.0.9 < 20.0.49.
++    assert latest.compare("20.0.9", "20.0.49") == "outdated"
++
++
++def test_compare_names_the_offending_side(monkeypatch, tmp_path, capsys):
++    _serve(monkeypatch, {"latest": "20.1.3"})
++    rc = latest.main(["--pinned-file", _pin(tmp_path, "latest\n")])
++    assert rc == 2
++    assert "pinned ccusage is" in capsys.readouterr().err
++
++    _serve(monkeypatch, {"latest": "21.0.0-rc.1"})
++    rc = latest.main(["--pinned-file", _pin(tmp_path)])
++    assert rc == 2
++    assert "npm latest ccusage is" in capsys.readouterr().err
++
++
++def test_outdated_is_reported(monkeypatch, tmp_path, capsys):
++    _serve(monkeypatch, {"latest": "20.1.3"})
++    rc = latest.main(["--pinned-file", _pin(tmp_path, "20.0.49\n")])
++    assert rc == 0
++    out = capsys.readouterr().out
++    assert "pinned:  20.0.49" in out
++    assert "latest:  20.1.3" in out
++    assert "status:  outdated" in out
++
++
++def test_current_and_pinned_ahead_are_reported(monkeypatch, tmp_path, capsys):
++    _serve(monkeypatch, {"latest": "20.0.49"})
++    rc = latest.main(["--pinned-file", _pin(tmp_path)])
++    assert rc == 0
++    assert "status:  current" in capsys.readouterr().out
++
++    _serve(monkeypatch, {"latest": "20.0.48"})
++    rc = latest.main(["--pinned-file", _pin(tmp_path)])
++    assert rc == 0
++    assert "status:  pinned-ahead" in capsys.readouterr().out
++
++
++def test_json_mode(monkeypatch, tmp_path, capsys):
++    _serve(monkeypatch, {"latest": "20.1.3"})
++    rc = latest.main(["--pinned-file", _pin(tmp_path), "--json"])
++    assert rc == 0
++    assert json.loads(capsys.readouterr().out) == {
++        "pinned": "20.0.49", "latest": "20.1.3", "status": "outdated"}
++
++
++def test_github_output_appends_step_outputs(monkeypatch, tmp_path):
++    _serve(monkeypatch, {"latest": "20.1.3"})
++    out_file = tmp_path / "github_output"
++    monkeypatch.setenv("GITHUB_OUTPUT", str(out_file))
++    rc = latest.main(["--pinned-file", _pin(tmp_path), "--github-output"])
++    assert rc == 0
++    assert out_file.read_text() == (
++        "pinned=20.0.49\nlatest=20.1.3\nstatus=outdated\n")
++
++
++def test_github_output_without_the_env_var_is_an_error(
++        monkeypatch, tmp_path, capsys):
++    _serve(monkeypatch, {"latest": "20.1.3"})
++    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
++    rc = latest.main(["--pinned-file", _pin(tmp_path), "--github-output"])
++    assert rc == 2
++    assert "GITHUB_OUTPUT" in capsys.readouterr().err
++
++
++def test_network_failure_fails_after_retries(monkeypatch, tmp_path, capsys):
++    _serve(monkeypatch, [OSError("boom")])
++    rc = latest.main(["--pinned-file", _pin(tmp_path)])
++    assert rc == 2
++    err = capsys.readouterr().err
++    # Every attempt must be visible in the log, not just the final failure.
++    assert "npm fetch attempt 1/3 failed (boom); retrying" in err
++    assert "npm fetch attempt 2/3 failed (boom); retrying" in err
++    assert "unreachable after 3 attempts: boom" in err
++
++
++def test_transient_blip_retries_then_succeeds(monkeypatch, tmp_path, capsys):
++    _serve(monkeypatch, [OSError("transient"), {"latest": "20.1.3"}])
++    rc = latest.main(["--pinned-file", _pin(tmp_path)])
++    assert rc == 0
++    assert "status:  outdated" in capsys.readouterr().out
++
++
++def test_payload_without_latest_tag_is_an_error(monkeypatch, tmp_path, capsys):
++    _serve(monkeypatch, {"next": "21.0.0-rc.1"})
++    rc = latest.main(["--pinned-file", _pin(tmp_path)])
++    assert rc == 2
++    assert "`latest`" in capsys.readouterr().err
++
++
++def test_missing_pin_file_is_an_error(monkeypatch, tmp_path):
++    _serve(monkeypatch, {"latest": "20.1.3"})
++    rc = latest.main(["--pinned-file", str(tmp_path / "absent")])
++    assert rc == 2

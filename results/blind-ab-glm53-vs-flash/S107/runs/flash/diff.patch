@@ -1,0 +1,193 @@
+diff --git a/deploy/k8s/gateway.yaml b/deploy/k8s/gateway.yaml
+index 295f56a..6d5f823 100644
+--- a/deploy/k8s/gateway.yaml
++++ b/deploy/k8s/gateway.yaml
+@@ -427,7 +427,11 @@ spec:
+             # Per-file subPath mounts: the registry root needs a bots/ subdir,
+             # which a nested whole-ConfigMap mount can't create inside a
+             # read-only parent mount. subPath lets kubelet create the nested
+-            # paths in the container filesystem. (Add a mount when adding a bot.)
++            # paths in the container filesystem. (Add a mount when adding a
++            # bot — tests/unit/test_bot_deploy.py fails the build if a bot is
++            # in the ConfigMap but not mounted here; a missing mount makes the
++            # gateway answer 404 "unknown model" for it while everything else
++            # keeps working, which is how #104 shipped.)
+             - name: config
+               mountPath: /etc/saga/config/embeddings.yaml
+               subPath: embeddings.yaml
+@@ -444,6 +448,10 @@ spec:
+               mountPath: /etc/saga/config/bots/intern-ai-raadgiver.yaml
+               subPath: intern-ai-raadgiver.yaml
+               readOnly: true
++            - name: config-bots
++              mountPath: /etc/saga/config/bots/raw-gemma-4-26b.yaml
++              subPath: raw-gemma-4-26b.yaml
++              readOnly: true
+             - name: hf-cache
+               mountPath: /cache/hf
+             # Projected API credentials (token, CA, namespace) at the standard
+diff --git a/deploy/k8s/refresh-cronjob.yaml b/deploy/k8s/refresh-cronjob.yaml
+index 3f53c05..961da7c 100644
+--- a/deploy/k8s/refresh-cronjob.yaml
++++ b/deploy/k8s/refresh-cronjob.yaml
+@@ -105,6 +105,10 @@ spec:
+                   mountPath: /etc/saga/config/bots/intern-ai-raadgiver.yaml
+                   subPath: intern-ai-raadgiver.yaml
+                   readOnly: true
++                - name: config-bots
++                  mountPath: /etc/saga/config/bots/raw-gemma-4-26b.yaml
++                  subPath: raw-gemma-4-26b.yaml
++                  readOnly: true
+                 - name: seed
+                   mountPath: /etc/saga/seed
+                   readOnly: true
+diff --git a/deploy/k8s/seed-job.yaml b/deploy/k8s/seed-job.yaml
+index 93d3530..18f756e 100644
+--- a/deploy/k8s/seed-job.yaml
++++ b/deploy/k8s/seed-job.yaml
+@@ -91,6 +91,10 @@ spec:
+               mountPath: /etc/saga/config/bots/intern-ai-raadgiver.yaml
+               subPath: intern-ai-raadgiver.yaml
+               readOnly: true
++            - name: config-bots
++              mountPath: /etc/saga/config/bots/raw-gemma-4-26b.yaml
++              subPath: raw-gemma-4-26b.yaml
++              readOnly: true
+             - name: seed
+               mountPath: /etc/saga/seed
+               readOnly: true
+diff --git a/tests/unit/test_bot_deploy.py b/tests/unit/test_bot_deploy.py
+new file mode 100644
+index 0000000..fba98e9
+--- /dev/null
++++ b/tests/unit/test_bot_deploy.py
+@@ -0,0 +1,129 @@
++"""Every deployed bot file must reach every consumer of the bots ConfigMap.
++
++The k8s manifests mount the ``saga-config-bots`` ConfigMap ONE FILE AT A
++TIME via ``subPath`` (the registry root needs a ``bots/`` subdir, which a
++nested whole-ConfigMap mount can't create — see the volumeMounts comment
++in gateway.yaml). The flip side: a bot registered in the configMapGenerator
++but missing its volumeMount is silently ABSENT from the running registry.
++The gateway starts fine, serves the other bots, and answers
++``404 unknown model`` for the new one — which is exactly how #104 shipped
++(``raw-gemma-4-26b`` was in the ConfigMap but never mounted).
++
++These tests pin the whole chain so a bot cannot half-land again:
++
++    bots/*.yaml on disk  ->  configMapGenerator  ->  subPath mounts
++                                    ->  registry ids (deploy/k8s/config)
++"""
++
++from __future__ import annotations
++
++from pathlib import Path
++
++import pytest
++import yaml
++
++from saga.config import ConfigRegistry
++
++REPO = Path(__file__).resolve().parents[2]
++K8S = REPO / "deploy" / "k8s"
++BOTS_DIR = K8S / "config" / "bots"
++MOUNT_ROOT = "/etc/saga/config/bots"
++
++# Every manifest that mounts the saga-config-bots ConfigMap per file. Add a
++# manifest here when a new workload starts consuming bot config.
++CONSUMERS = ("gateway.yaml", "seed-job.yaml", "refresh-cronjob.yaml")
++
++
++def _bot_yaml_files() -> set[str]:
++    """Bot YAMLs on disk (the registry's source of truth for what exists)."""
++    return {p.name for p in sorted(BOTS_DIR.glob("*.yaml")) if not p.name.startswith("_")}
++
++
++def _generator_bot_keys() -> set[str]:
++    """ConfigMap keys the saga-config-bots configMapGenerator produces.
++
++    Entries are either ``path`` (key = basename) or ``key=path``.
++    """
++    kustomization = yaml.safe_load((K8S / "kustomization.yaml").read_text())
++    generators = [g for g in kustomization["configMapGenerator"] if g["name"] == "saga-config-bots"]
++    assert len(generators) == 1, "saga-config-bots must have exactly one generator"
++    return {
++        entry.split("=", 1)[0] if "=" in entry else Path(entry).name
++        for entry in generators[0]["files"]
++    }
++
++
++def _bot_mounts(manifest_name: str) -> dict[str, str]:
++    """{subPath: mountPath} for every saga-config-bots mount in a manifest.
++
++    Walks every YAML document and every container/pod-template in it, so
++    Deployment, Job, and CronJob shapes all work without per-kind parsing.
++    """
++    docs = list(yaml.safe_load_all((K8S / manifest_name).read_text()))
++
++    # The volume name that carries the bots ConfigMap in this manifest
++    # (source manifests reference the un-suffixed generator name).
++    volume_names = {
++        node["name"]
++        for doc in docs
++        for node in _walk(doc)
++        if isinstance(node.get("configMap"), dict)
++        and str(node["configMap"].get("name", "")).startswith("saga-config-bots")
++    }
++    assert volume_names, f"{manifest_name} declares no saga-config-bots volume"
++
++    mounts: dict[str, str] = {}
++    for doc in docs:
++        for node in _walk(doc):
++            node_mounts = node.get("volumeMounts")
++            if not isinstance(node_mounts, list):
++                continue
++            for mount in node_mounts:
++                if mount.get("name") not in volume_names:
++                    continue
++                sub_path = mount.get("subPath")
++                assert sub_path, (
++                    f"{manifest_name}: saga-config-bots mount without subPath "
++                    f"(a whole-volume mount would shadow per-file mounts): {mount}"
++                )
++                assert mount["mountPath"] == f"{MOUNT_ROOT}/{sub_path}", (
++                    f"{manifest_name}: bot mountPath does not match its subPath: {mount}"
++                )
++                mounts[sub_path] = mount["mountPath"]
++    return mounts
++
++
++def _walk(node: object):
++    """Yield every dict anywhere inside a parsed YAML structure."""
++    if isinstance(node, dict):
++        yield node
++        for value in node.values():
++            yield from _walk(value)
++    elif isinstance(node, list):
++        for item in node:
++            yield from _walk(item)
++
++
++def test_every_bot_file_is_registered_in_the_configmap_generator() -> None:
++    # A bot file on disk that the generator misses never reaches ANY pod —
++    # the gateway keeps serving the old registry (and the bot looks "added"
++    # because the file exists in git).
++    assert _generator_bot_keys() == _bot_yaml_files()
++
++
++@pytest.mark.parametrize("manifest", CONSUMERS)
++def test_every_configmap_bot_is_mounted_in_consumer(manifest: str) -> None:
++    # THE #104 BUG: the file was in the ConfigMap but had no subPath mount,
++    # so the gateway's registry never saw it and chat 404'd
++    # "unknown model: raw-gemma-4-26b" while /healthz stayed green.
++    assert set(_bot_mounts(manifest)) == _generator_bot_keys()
++
++
++def test_deployed_registry_matches_the_configmap() -> None:
++    # The registry loaded from deploy/k8s/config (what CI validates and the
++    # gateway is expected to serve) must contain exactly the bots shipped in
++    # the ConfigMap — ids == ConfigMap keys minus the .yaml suffix.
++    registry = ConfigRegistry.load(K8S / "config")
++    ids = {bot.id for bot in registry.bots()}
++    keys = {key[: -len(".yaml")] for key in _generator_bot_keys()}
++    assert ids == keys
